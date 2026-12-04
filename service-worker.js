@@ -20,9 +20,11 @@ import {
   effectiveTimeoutSeconds,
   formatTimeout,
   autoEligible,
+  manualEligible,
   isInternalUrl,
   hostnameOf,
-  urlExcluded
+  urlExcluded,
+  groupDuplicateTabs
 } from './common.js';
 
 /* ------------------------------------------------------------------ *
@@ -31,10 +33,25 @@ import {
 
 const RUNTIME_KEY = 'tuRuntime';
 const SWEEP_ALARM = 'tabunloader-sweep';
+const TAB_UNLOAD_MENU_ID = 'tabunloader-unload-tab';
+const TAB_PROTECTION_MENU_ID = 'tabunloader-toggle-protection';
+const TAB_PROTECT_15_MIN_MENU_ID = 'tabunloader-protect-15-minutes';
+const TAB_PROTECT_1_HOUR_MENU_ID = 'tabunloader-protect-1-hour';
+const TAB_UNLOAD_SITE_MENU_ID = 'tabunloader-unload-site-tabs';
+const TAB_SHOW_ORIGINAL_MENU_ID = 'tabunloader-show-original';
 const SWEEP_PERIOD_MIN = 0.5; // Chrome's minimum alarm period in packaged extensions
 const STARTUP_PHASE_MS = 3 * 60 * 1000; // collect "restored" candidates for 3 minutes
-const MAX_DISCARD_ATTEMPTS = 3; // per tab per activation cycle (prevents loops)
 const AUTO_RETRY_COOLDOWN_MS = 8 * 1000;
+// Retries back off exponentially and are never abandoned: Chrome refuses to
+// discard a tab while its navigation is in flight, so a tab that lost three
+// races in a row used to be given up on permanently and stayed loaded for the
+// rest of the session. It must still be unloaded once the page settles.
+const MAX_RETRY_COOLDOWN_MS = 5 * 60 * 1000;
+// Tab/window events also sweep, so an already-expired tab is unloaded the moment
+// the user interacts with the browser instead of waiting for the next alarm.
+// Throttled so fast tab switching stays cheap.
+const MIN_EVENT_SWEEP_INTERVAL_MS = 10 * 1000;
+const BADGE_COLOR = '#2563eb';
 
 /**
  * autoEligible() reasons that must NOT block the startup gate or a manual
@@ -60,6 +77,7 @@ function freshRuntime() {
     created: new Set(), // tabs created during this session (not restored)
     loaded: new Set(), // tabs observed loading/complete this session
     protectedIds: new Set(), // user-protected tabs (session scope)
+    protectionExpiry: new Map(), // timed protection: tabId -> expiration timestamp
     inactiveSince: new Map(), // tabId -> ms timestamp when it became inactive
     attempts: new Map(), // tabId -> failed discard attempts since last activation
     lastAttemptAt: new Map(), // tabId -> ms timestamp (memory only, anti-thrash)
@@ -79,6 +97,7 @@ function serializeRuntime(rt) {
     created: [...rt.created],
     loaded: [...rt.loaded],
     protectedIds: [...rt.protectedIds],
+    protectionExpiry: Object.fromEntries(rt.protectionExpiry),
     inactiveSince: Object.fromEntries(rt.inactiveSince),
     attempts: Object.fromEntries(rt.attempts),
     lastActiveByWindow: Object.fromEntries(rt.lastActiveByWindow),
@@ -103,6 +122,9 @@ function deserializeRuntime(raw) {
   rt.created = new Set(arr(raw.created));
   rt.loaded = new Set(arr(raw.loaded));
   rt.protectedIds = new Set(arr(raw.protectedIds));
+  rt.protectionExpiry = new Map(
+    entries(raw.protectionExpiry).map(([k, v]) => [Number(k), Number(v) || 0])
+  );
   rt.inactiveSince = new Map(entries(raw.inactiveSince).map(([k, v]) => [Number(k), Number(v) || 0]));
   rt.attempts = new Map(entries(raw.attempts).map(([k, v]) => [Number(k), Number(v) || 0]));
   rt.lastActiveByWindow = new Map(
@@ -151,6 +173,8 @@ async function init() {
   rt = session[RUNTIME_KEY] ? deserializeRuntime(session[RUNTIME_KEY]) : freshRuntime();
   lastFlushed = JSON.stringify(serializeRuntime(rt));
   await ensureAlarm();
+  initBadge();
+  void refreshBadge();
 }
 
 /**
@@ -182,7 +206,10 @@ function scheduleFlush() {
 async function ensureAlarm() {
   try {
     const existing = await chrome.alarms.get(SWEEP_ALARM);
-    if (!existing || existing.periodInMinutes !== SWEEP_PERIOD_MIN) {
+    // Recreating an existing alarm restarts its schedule, which would postpone
+    // every sweep whenever the worker wakes up frequently — only create it when
+    // it is genuinely missing.
+    if (!existing) {
       await chrome.alarms.create(SWEEP_ALARM, {
         delayInMinutes: SWEEP_PERIOD_MIN,
         periodInMinutes: SWEEP_PERIOD_MIN
@@ -191,6 +218,93 @@ async function ensureAlarm() {
   } catch (err) {
     console.warn('TabUnloader: could not create sweep alarm', err);
   }
+}
+
+/* ------------------------------------------------------------------ *
+ * Toolbar badge — how many tabs are currently holding memory
+ * ------------------------------------------------------------------ */
+
+let badgeReady = false;
+let badgeTimer = null;
+let duplicateBadgeTimer = null;
+const DUPLICATE_BADGE_COLOR = '#dc2626';
+
+function initBadge() {
+  if (badgeReady || !chrome.action?.setBadgeText) return;
+  badgeReady = true;
+  try {
+    void chrome.action.setBadgeBackgroundColor({ color: BADGE_COLOR });
+  } catch {
+    /* cosmetic only */
+  }
+}
+
+async function setBadge(loadedCount) {
+  initBadge();
+  try {
+    await chrome.action?.setBadgeText({ text: loadedCount > 0 ? String(loadedCount) : '' });
+  } catch {
+    /* the action API can be unavailable — never fail a sweep over the badge */
+  }
+}
+
+async function refreshBadge() {
+  try {
+    const tabs = await chrome.tabs.query({});
+    await setBadge(tabs.filter((t) => !t.discarded).length);
+    await updateDuplicateBadges(tabs);
+  } catch (err) {
+    console.warn('TabUnloader badge update failed', err);
+  }
+}
+
+/** Debounced badge refresh for chatty tab events. */
+function scheduleBadge() {
+  if (badgeTimer !== null) return;
+  badgeTimer = setTimeout(() => {
+    badgeTimer = null;
+    void refreshBadge();
+  }, 800);
+}
+
+async function updateDuplicateBadges(tabs) {
+  const loadedCount = tabs.filter((tab) => !tab.discarded).length;
+  const duplicates = new Set(
+    groupDuplicateTabs(tabs).flatMap((group) => group.duplicates.map((tab) => tab.id))
+  );
+
+  await Promise.all(tabs.map(async (tab) => {
+    const tabId = tab.id;
+    const isDuplicate = duplicates.has(tabId);
+    await Promise.all([
+      chrome.action.setBadgeText({
+        tabId,
+        text: isDuplicate ? 'DUP' : loadedCount > 0 ? String(loadedCount) : ''
+      }),
+      chrome.action.setBadgeBackgroundColor({
+        tabId,
+        color: isDuplicate ? DUPLICATE_BADGE_COLOR : BADGE_COLOR
+      })
+    ]);
+  }));
+}
+
+async function refreshDuplicateBadges() {
+  try {
+    const tabs = await chrome.tabs.query({});
+    await setBadge(tabs.filter((tab) => !tab.discarded).length);
+    await updateDuplicateBadges(tabs);
+  } catch (err) {
+    console.warn('TabUnloader duplicate badge update failed', err);
+  }
+}
+
+function scheduleDuplicateBadges() {
+  if (duplicateBadgeTimer !== null) return;
+  duplicateBadgeTimer = setTimeout(() => {
+    duplicateBadgeTimer = null;
+    void refreshDuplicateBadges();
+  }, 150);
 }
 
 /* ------------------------------------------------------------------ *
@@ -236,12 +350,10 @@ async function discardTab(tab, kind) {
   const isAutomatic = kind !== 'manual';
 
   if (isAutomatic) {
-    const last = rt.lastAttemptAt.get(tab.id) || 0;
-    if (now - last < AUTO_RETRY_COOLDOWN_MS) return { ok: false, reason: 'cooldown' };
     const fails = rt.attempts.get(tab.id) || 0;
-    if (fails >= MAX_DISCARD_ATTEMPTS) {
-      return { ok: false, reason: 'attempts-exhausted', message: 'Gave up after repeated failures.' };
-    }
+    const cooldown = Math.min(MAX_RETRY_COOLDOWN_MS, AUTO_RETRY_COOLDOWN_MS * 2 ** Math.min(fails, 6));
+    const last = rt.lastAttemptAt.get(tab.id) || 0;
+    if (now - last < cooldown) return { ok: false, reason: 'cooldown' };
     rt.lastAttemptAt.set(tab.id, now);
     rt.attempts.set(tab.id, fails + 1);
   }
@@ -252,6 +364,8 @@ async function discardTab(tab, kind) {
       if (kind === 'manual') rt.stats.manual += 1;
       else rt.stats.auto += 1;
       rt.inactiveSince.delete(tab.id);
+      rt.attempts.delete(tab.id);
+      rt.lastAttemptAt.delete(tab.id);
       return { ok: true };
     }
     rt.stats.failed += 1;
@@ -277,12 +391,23 @@ function prune(aliveTabs) {
   for (const set of [rt.startupSet, rt.activated, rt.created, rt.loaded, rt.protectedIds]) {
     for (const id of set) if (!alive.has(id)) set.delete(id);
   }
-  for (const map of [rt.inactiveSince, rt.attempts, rt.lastAttemptAt]) {
+  for (const map of [rt.protectionExpiry, rt.inactiveSince, rt.attempts, rt.lastAttemptAt]) {
     for (const id of map.keys()) if (!alive.has(id)) map.delete(id);
   }
   for (const [windowId, tabId] of rt.lastActiveByWindow) {
     if (!alive.has(tabId)) rt.lastActiveByWindow.delete(windowId);
   }
+}
+
+function expireTimedProtections(now) {
+  let changed = false;
+  for (const [tabId, expiry] of rt.protectionExpiry) {
+    if (expiry > now) continue;
+    rt.protectionExpiry.delete(tabId);
+    rt.protectedIds.delete(tabId);
+    changed = true;
+  }
+  return changed;
 }
 
 /** Startup gate: discard restored tabs that are not discarded yet. */
@@ -299,10 +424,10 @@ async function gatePass(tabs) {
       continue;
     }
     if (tab.discarded) {
-      // Already unloaded. Keep guarding it while the session-restore machinery
-      // is still active (it can re-navigate a discarded restored tab); once the
-      // startup phase has passed, drop it so future sweeps stay cheap.
-      if (Date.now() > rt.startupPhaseEnd) rt.startupSet.delete(tab.id);
+      // Already unloaded. Keep guarding it for the whole session: Chrome's
+      // session-restore machinery can re-navigate a restored tab at any point
+      // (not just in the first minutes), and a tab the user never opened must
+      // go back to being unloaded. Activation removes it from this set.
       continue;
     }
     if (tab.active) continue; // active tabs cannot be discarded by Chrome
@@ -324,13 +449,14 @@ async function doSweep() {
   const timeout = effectiveTimeoutSeconds(settings);
   const autoOn = settings.autoUnload && !rt.paused && timeout > 0;
 
-  if (!startupNow && !inStartupPhase && rt.startupSet.size === 0 && !autoOn) {
+  if (!startupNow && !inStartupPhase && rt.startupSet.size === 0 && !autoOn && rt.protectionExpiry.size === 0) {
     return; // nothing to do — no tab query, no work
   }
 
   const tabs = await chrome.tabs.query({});
   rt.pendingStartup = false;
   prune(tabs);
+  expireTimedProtections(now);
 
   if (settings.startupProtection) {
     if (startupNow || inStartupPhase) {
@@ -373,14 +499,28 @@ async function doSweep() {
   }
 
   await flush();
+  void refreshBadge(); // after the discards, so the badge shows the new total
 }
+
+let lastSweepAt = 0;
 
 function runSweep() {
   if (sweepInFlight) return sweepInFlight;
   sweepInFlight = doSweep().finally(() => {
     sweepInFlight = null;
+    lastSweepAt = Date.now();
   });
   return sweepInFlight;
+}
+
+/**
+ * Sweep triggered by a tab/window event. Unloading then reacts to what the user
+ * just did (switching away, closing a tab, focusing another window) instead of
+ * lagging until the next 30 s alarm. Throttled to keep it cheap.
+ */
+function requestSweep() {
+  if (Date.now() - lastSweepAt < MIN_EVENT_SWEEP_INTERVAL_MS) return;
+  void runSweep().catch((e) => console.warn('TabUnloader sweep failed', e));
 }
 
 /* ------------------------------------------------------------------ *
@@ -388,6 +528,7 @@ function runSweep() {
  * ------------------------------------------------------------------ */
 
 function buildCounts(tabs) {
+  const ctx = sweepContext();
   const counts = {
     total: tabs.length,
     loaded: 0,
@@ -398,6 +539,7 @@ function buildCounts(tabs) {
     active: 0,
     internal: 0,
     unloadable: 0,
+    candidates: 0,
     guarded: 0
   };
   for (const tab of tabs) {
@@ -414,8 +556,9 @@ function buildCounts(tabs) {
     if (isInternalUrl(tab.url)) counts.internal += 1;
     if (rt.protectedIds.has(tab.id)) counts.protected += 1;
     if (urlExcluded(tab.url, settings.exclusions)) counts.excluded += 1;
-    if (!tab.active && !tab.discarded && !isInternalUrl(tab.url) && policyAllows(tab)) {
-      counts.unloadable += 1; // eligible for a manual bulk unload right now
+    if (!tab.active && !tab.discarded && !isInternalUrl(tab.url)) {
+      counts.candidates += 1; // anything "Unload all" could act on at all
+      if (manualEligible(tab, ctx).ok) counts.unloadable += 1;
     }
   }
   return counts;
@@ -456,7 +599,11 @@ function buildLoadedBreakdown(tabs) {
             ? 'Eligible — unloads at the next check'
             : `Idle ${idleFor}s of ${formatTimeout(timeout)}`;
     } else {
-      reason = LOADED_REASON_TEXT[verdict.reason] || verdict.reason;
+      const expiry = rt.protectionExpiry.get(tab.id);
+      reason =
+        verdict.reason === 'protected-by-user' && expiry
+          ? `Protected for ${formatTimeout(Math.max(1, Math.ceil((expiry - now) / 1000)))}`
+          : LOADED_REASON_TEXT[verdict.reason] || verdict.reason;
     }
     out.push({
       id: tab.id,
@@ -472,21 +619,166 @@ function buildLoadedBreakdown(tabs) {
 
 async function handleMessage(msg) {
   await ensureReady();
+  if (expireTimedProtections(Date.now())) {
+    await flush();
+    requestSweep();
+  }
   switch (msg?.type) {
     case 'snapshot': {
       const tabs = await chrome.tabs.query({});
       prune(tabs);
+      expireTimedProtections(Date.now());
+      await flush();
       return {
         ok: true,
         settings,
         paused: rt.paused,
         stats: { ...rt.stats },
         protectedIds: [...rt.protectedIds],
+        protectionExpiry: Object.fromEntries(rt.protectionExpiry),
         loadedIds: [...rt.loaded],
         counts: buildCounts(tabs),
         loadedTabs: buildLoadedBreakdown(tabs),
+        duplicateGroups: groupDuplicateTabs(tabs).map((group) => ({
+          url: group.url,
+          original: {
+            id: group.original.id,
+            title: group.original.title || group.original.url,
+            url: group.original.url,
+            windowId: group.original.windowId
+          },
+          duplicates: group.duplicates.map((tab) => ({
+            id: tab.id,
+            title: tab.title || tab.url,
+            url: tab.url,
+            windowId: tab.windowId
+          }))
+        })),
         startupActive: rt.pendingStartup || Date.now() <= rt.startupPhaseEnd
       };
+    }
+
+    case 'showOriginal': {
+      const tabId = Number(msg.tabId);
+      if (!Number.isInteger(tabId)) return { ok: false, message: 'Invalid tab id.' };
+      const tabs = await chrome.tabs.query({});
+      const group = groupDuplicateTabs(tabs).find(
+        (item) => item.duplicates.some((tab) => tab.id === tabId)
+      );
+      if (!group) return { ok: false, message: 'No matching original tab is open.' };
+      if (group.original.windowId !== tabs.find((tab) => tab.id === tabId)?.windowId) {
+        await chrome.windows.update(group.original.windowId, { focused: true });
+      }
+      await chrome.tabs.update(group.original.id, { active: true });
+      return { ok: true, originalTabId: group.original.id };
+    }
+
+    case 'unloadContextTab': {
+      const tabId = Number(msg.tabId);
+      if (!Number.isInteger(tabId)) return { ok: false, message: 'Invalid tab id.' };
+      let tab = await chrome.tabs.get(tabId).catch(() => null);
+      if (!tab) return { ok: false, message: 'Tab no longer exists.' };
+      if (tab.discarded) return { ok: false, message: 'This tab is already unloaded.' };
+      if (isInternalUrl(tab.url)) {
+        return { ok: false, message: 'Chrome does not allow unloading browser pages.' };
+      }
+
+      let switchedAway = false;
+      if (tab.active) {
+        const windowTabs = (await chrome.tabs.query({ windowId: tab.windowId }))
+          .sort((a, b) => a.index - b.index);
+        const index = windowTabs.findIndex((item) => item.id === tabId);
+        const next = windowTabs[index + 1] || windowTabs[index - 1];
+        if (!next) {
+          return { ok: false, message: 'This is the only tab in the window, so Chrome cannot unload it.' };
+        }
+        await chrome.tabs.update(next.id, { active: true });
+        tab = await chrome.tabs.get(tabId).catch(() => null);
+        if (!tab) return { ok: false, message: 'Tab no longer exists.' };
+        switchedAway = true;
+      }
+
+      const res = await discardTab(tab, 'manual');
+      await flush();
+      void refreshBadge();
+      if (!res.ok) {
+        return { ok: false, message: res.message || 'Chrome did not permit discarding this tab.' };
+      }
+      return {
+        ok: true,
+        message: switchedAway
+          ? 'Switched to another tab and unloaded this one. It stays open.'
+          : 'Tab unloaded. It stays open and reloads when you activate it.'
+      };
+    }
+
+    case 'unloadSiteTabs': {
+      const tabId = Number(msg.tabId);
+      if (!Number.isInteger(tabId)) return { ok: false, message: 'Invalid tab id.' };
+      const sourceTab = await chrome.tabs.get(tabId).catch(() => null);
+      if (!sourceTab) return { ok: false, message: 'Tab no longer exists.' };
+      const host = hostnameOf(sourceTab.url);
+      if (!host) return { ok: false, message: 'This tab has no website hostname.' };
+
+      const tabs = await chrome.tabs.query({});
+      const matchingTabs = tabs.filter((tab) => tab.id !== tabId && hostnameOf(tab.url) === host);
+      const ctx = sweepContext();
+      let discarded = 0;
+      let failed = 0;
+      let skipped = 0;
+
+      for (const tab of matchingTabs) {
+        const verdict = manualEligible(tab, ctx);
+        if (!verdict.ok) {
+          skipped += 1;
+          continue;
+        }
+        const res = await discardTab(tab, 'manual');
+        if (res.ok) discarded += 1;
+        else failed += 1;
+      }
+
+      await flush();
+      void refreshBadge();
+      const summary = `Unloaded ${discarded} of ${matchingTabs.length} other tab(s) on ${host}` +
+        `${failed ? `; ${failed} failed` : ''}${skipped ? `; ${skipped} protected, active, or already unloaded` : ''}.`;
+      return { ok: true, discarded, failed, skipped, message: summary };
+    }
+
+    case 'unloadTab': {
+      const tabId = Number(msg.tabId);
+      if (!Number.isInteger(tabId)) return { ok: false, message: 'Invalid tab id.' };
+      const tab = await chrome.tabs.get(tabId).catch(() => null);
+      if (!tab) return { ok: false, message: 'Tab no longer exists.' };
+      let target = tab;
+      let switchedToOriginal = false;
+      if (tab.active) {
+        const tabs = await chrome.tabs.query({});
+        const group = groupDuplicateTabs(tabs).find(
+          (item) => item.duplicates.some((duplicate) => duplicate.id === tabId)
+        );
+        if (!group) {
+          return { ok: false, message: 'Chrome does not allow discarding the active tab. Switch away and try again.' };
+        }
+        if (group.original.windowId !== tab.windowId) {
+          await chrome.windows.update(group.original.windowId, { focused: true });
+        }
+        await chrome.tabs.update(group.original.id, { active: true });
+        target = await chrome.tabs.get(tabId);
+        switchedToOriginal = true;
+      }
+      const res = await discardTab(target, 'manual');
+      await flush();
+      void refreshBadge();
+      if (res.ok) {
+        return {
+          ok: true,
+          message: switchedToOriginal
+            ? 'Moved to the original tab and unloaded this duplicate.'
+            : 'Tab unloaded. It stays open and reloads when you activate it.'
+        };
+      }
+      return { ok: false, message: res.message || 'Chrome did not permit discarding this tab.' };
     }
 
     case 'unloadCurrent': {
@@ -509,6 +801,7 @@ async function handleMessage(msg) {
         if (!fresh) return { ok: false, message: 'Tab no longer exists.' };
         const res = await discardTab(fresh, 'manual');
         await flush();
+        void refreshBadge();
         if (res.ok) {
           return {
             ok: true,
@@ -522,6 +815,7 @@ async function handleMessage(msg) {
 
       const res = await discardTab(tab, 'manual');
       await flush();
+      void refreshBadge();
       if (res.ok) {
         return { ok: true, message: 'Tab unloaded. It stays open and reloads when you activate it.' };
       }
@@ -538,17 +832,33 @@ async function handleMessage(msg) {
     case 'unloadAll': {
       const tabs = await chrome.tabs.query({});
       prune(tabs);
+      const ctx = sweepContext();
       let discarded = 0;
       let failed = 0;
+      const skipped = new Map(); // reason → count, so the popup can explain
       for (const tab of tabs) {
         if (tab.active || tab.discarded || isInternalUrl(tab.url)) continue;
-        if (!policyAllows(tab)) continue;
+        const verdict = manualEligible(tab, ctx);
+        if (!verdict.ok) {
+          skipped.set(verdict.reason, (skipped.get(verdict.reason) || 0) + 1);
+          continue;
+        }
         const res = await discardTab(tab, 'manual');
         if (res.ok) discarded += 1;
         else failed += 1;
       }
       await flush();
-      return { ok: true, discarded, failed };
+      void refreshBadge();
+      const skippedTotal = [...skipped.values()].reduce((a, b) => a + b, 0);
+      return {
+        ok: true,
+        discarded,
+        failed,
+        skipped: skippedTotal,
+        skippedText: [...skipped]
+          .map(([reason, count]) => `${count} ${(LOADED_REASON_TEXT[reason] || reason).toLowerCase()}`)
+          .join(', ')
+      };
     }
 
     case 'setProtected': {
@@ -556,8 +866,50 @@ async function handleMessage(msg) {
       if (!Number.isInteger(tabId)) return { ok: false, message: 'Invalid tab id.' };
       if (msg.value) rt.protectedIds.add(tabId);
       else rt.protectedIds.delete(tabId);
+      rt.protectionExpiry.delete(tabId);
       await flush();
       return { ok: true, protectedIds: [...rt.protectedIds] };
+    }
+
+    case 'toggleTabProtection': {
+      const tabId = Number(msg.tabId);
+      if (!Number.isInteger(tabId)) return { ok: false, message: 'Invalid tab id.' };
+      const tab = await chrome.tabs.get(tabId).catch(() => null);
+      if (!tab) return { ok: false, message: 'Tab no longer exists.' };
+      const protectedNow = !rt.protectedIds.has(tabId);
+      if (protectedNow) rt.protectedIds.add(tabId);
+      else rt.protectedIds.delete(tabId);
+      rt.protectionExpiry.delete(tabId);
+      await flush();
+      if (!protectedNow) requestSweep();
+      return {
+        ok: true,
+        protected: protectedNow,
+        message: protectedNow
+          ? 'Tab protected from automatic unloading for this session.'
+          : 'Tab protection removed; normal automatic-unload rules apply.'
+      };
+    }
+
+    case 'protectTabForDuration': {
+      const tabId = Number(msg.tabId);
+      const durationMinutes = Number(msg.durationMinutes);
+      if (!Number.isInteger(tabId)) return { ok: false, message: 'Invalid tab id.' };
+      if (![15, 60].includes(durationMinutes)) {
+        return { ok: false, message: 'Unsupported protection duration.' };
+      }
+      const tab = await chrome.tabs.get(tabId).catch(() => null);
+      if (!tab) return { ok: false, message: 'Tab no longer exists.' };
+      const expiresAt = Date.now() + durationMinutes * 60 * 1000;
+      rt.protectedIds.add(tabId);
+      rt.protectionExpiry.set(tabId, expiresAt);
+      await flush();
+      return {
+        ok: true,
+        protected: true,
+        expiresAt,
+        message: `Tab protected for ${durationMinutes === 60 ? '1 hour' : '15 minutes'}.`
+      };
     }
 
     case 'togglePause': {
@@ -585,6 +937,7 @@ async function handleMessage(msg) {
         });
         await chrome.storage.local.set({ [SETTINGS_KEY]: next });
         settings = next;
+        rt.protectionExpiry.delete(tabId);
         await flush();
         return {
           ok: true,
@@ -593,6 +946,7 @@ async function handleMessage(msg) {
         };
       }
       rt.protectedIds.add(tabId);
+      rt.protectionExpiry.delete(tabId);
       await flush();
       return { ok: true, mode: 'temporary', message: 'This tab is protected for this session.' };
     }
@@ -647,6 +1001,7 @@ chrome.runtime.onStartup.addListener(() => {
 });
 
 chrome.runtime.onInstalled.addListener((details) => {
+  registerTabContextMenus();
   void (async () => {
     await ensureReady();
     if (details.reason === 'install') {
@@ -666,6 +1021,97 @@ chrome.runtime.onInstalled.addListener((details) => {
   })().catch((e) => console.warn('TabUnloader install handling failed', e));
 });
 
+function registerTabContextMenus() {
+  if (!chrome.contextMenus?.removeAll || !chrome.contextMenus?.create) return;
+  chrome.contextMenus.removeAll(() => {
+    if (chrome.runtime.lastError) {
+      console.warn('TabUnloader could not reset the tab context menu', chrome.runtime.lastError.message);
+      return;
+    }
+    const items = [
+      {
+        id: TAB_UNLOAD_MENU_ID,
+        title: 'Unload this tab',
+        contexts: ['tab']
+      },
+      {
+        id: TAB_PROTECTION_MENU_ID,
+        title: 'Toggle tab protection',
+        contexts: ['tab']
+      },
+      {
+        id: TAB_PROTECT_15_MIN_MENU_ID,
+        title: 'Protect this tab for 15 minutes',
+        contexts: ['tab']
+      },
+      {
+        id: TAB_PROTECT_1_HOUR_MENU_ID,
+        title: 'Protect this tab for 1 hour',
+        contexts: ['tab']
+      },
+      {
+        id: TAB_UNLOAD_SITE_MENU_ID,
+        title: 'Unload other tabs on this site',
+        contexts: ['tab']
+      },
+      {
+        id: TAB_SHOW_ORIGINAL_MENU_ID,
+        title: 'Show original tab',
+        contexts: ['tab']
+      }
+    ];
+    for (const item of items) {
+      chrome.contextMenus.create(item, () => {
+        if (chrome.runtime.lastError) {
+          console.warn(
+            `TabUnloader could not add the "${item.title}" menu item`,
+            chrome.runtime.lastError.message
+          );
+        }
+      });
+    }
+  });
+}
+
+if (chrome.contextMenus?.onClicked?.addListener) {
+  chrome.contextMenus.onClicked.addListener((info, tab) => {
+    if (
+      ![
+        TAB_UNLOAD_MENU_ID,
+        TAB_PROTECTION_MENU_ID,
+        TAB_PROTECT_15_MIN_MENU_ID,
+        TAB_PROTECT_1_HOUR_MENU_ID,
+        TAB_UNLOAD_SITE_MENU_ID,
+        TAB_SHOW_ORIGINAL_MENU_ID
+      ].includes(info.menuItemId) ||
+      !Number.isInteger(tab?.id)
+    ) return;
+    const typeByMenuId = {
+      [TAB_UNLOAD_MENU_ID]: 'unloadContextTab',
+      [TAB_PROTECTION_MENU_ID]: 'toggleTabProtection',
+      [TAB_PROTECT_15_MIN_MENU_ID]: 'protectTabForDuration',
+      [TAB_PROTECT_1_HOUR_MENU_ID]: 'protectTabForDuration',
+      [TAB_UNLOAD_SITE_MENU_ID]: 'unloadSiteTabs',
+      [TAB_SHOW_ORIGINAL_MENU_ID]: 'showOriginal'
+    };
+    const type = typeByMenuId[info.menuItemId];
+    const durationMinutes = info.menuItemId === TAB_PROTECT_15_MIN_MENU_ID
+      ? 15
+      : info.menuItemId === TAB_PROTECT_1_HOUR_MENU_ID
+        ? 60
+        : undefined;
+    void handleMessage({ type, tabId: tab.id, durationMinutes })
+      .then((result) => {
+        if (!result?.ok) {
+          console.warn('TabUnloader tab menu action failed:', result?.message || 'Unknown error.');
+        } else if (type !== 'unloadContextTab' && result?.message) {
+          console.info(`TabUnloader: ${result.message}`);
+        }
+      })
+      .catch((err) => console.warn('TabUnloader tab menu action failed:', err));
+  });
+}
+
 chrome.tabs.onActivated.addListener((activeInfo) => {
   void (async () => {
     await ensureReady();
@@ -679,26 +1125,25 @@ chrome.tabs.onActivated.addListener((activeInfo) => {
     rt.attempts.delete(activeInfo.tabId); // fresh cycle → allow future attempts
     rt.lastAttemptAt.delete(activeInfo.tabId);
     await flush();
+    requestSweep(); // the tab we just left may already be past its timeout
+    scheduleBadge();
   })().catch((e) => console.warn('TabUnloader activation handling failed', e));
 });
 
 chrome.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
+  if (changeInfo.url || changeInfo.status === 'complete') scheduleDuplicateBadges();
   if (changeInfo.status !== 'loading' && changeInfo.status !== 'complete') return;
   void (async () => {
     await ensureReady();
     const now = Date.now();
-    // Chrome started a fresh load of a guarded restored tab → give the gate a
-    // fresh attempt budget for this navigation (still capped per navigation,
-    // and we never initiate loads ourselves, so this cannot loop).
-    if (
-      changeInfo.status === 'loading' &&
-      rt.startupSet.has(tabId) &&
-      !rt.activated.has(tabId)
-    ) {
-      rt.attempts.delete(tabId);
-      rt.lastAttemptAt.delete(tabId);
-    }
+    // Chrome refuses to discard a tab while a navigation is in flight, so every
+    // fresh load clears that tab's retry backoff — this is also what lets the
+    // startup gate try again when Chrome re-navigates a restored tab. We never
+    // initiate loads ourselves, so this cannot loop.
+    rt.attempts.delete(tabId);
+    rt.lastAttemptAt.delete(tabId);
     rt.loaded.add(tabId); // page has started/finished loading this session
+    scheduleBadge();
     if (tab.active) {
       rt.inactiveSince.delete(tabId);
     } else if (!rt.inactiveSince.has(tabId)) {
@@ -735,11 +1180,8 @@ chrome.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
       !isInternalUrl(tab.url) &&
       policyAllows(tab)
     ) {
-      // Fresh attempt budget per navigation: Chrome refuses discards while a
-      // load is in flight, so retry again at 'complete'. Event-driven only
-      // (we never initiate loads ourselves), so this cannot loop.
-      rt.attempts.delete(tabId);
-      rt.lastAttemptAt.delete(tabId);
+      // Chrome refuses discards while a load is in flight; the backoff was
+      // already cleared above, so the 'complete' event retries naturally.
       await discardTab(tab, 'group');
       await flush();
       return;
@@ -751,23 +1193,27 @@ chrome.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
 chrome.tabs.onCreated.addListener((tab) => {
   void (async () => {
     await ensureReady();
+    scheduleDuplicateBadges();
     rt.created.add(tab.id);
     if (tab.active) {
       rt.activated.add(tab.id);
       rt.startupSet.delete(tab.id);
     }
     await flush();
+    scheduleBadge();
   })().catch((e) => console.warn('TabUnloader create handling failed', e));
 });
 
 chrome.tabs.onRemoved.addListener((tabId) => {
   void (async () => {
     await ensureReady(); // never track state for closed tabs
+    scheduleDuplicateBadges();
     rt.startupSet.delete(tabId);
     rt.activated.delete(tabId);
     rt.created.delete(tabId);
     rt.loaded.delete(tabId);
     rt.protectedIds.delete(tabId);
+    rt.protectionExpiry.delete(tabId);
     rt.inactiveSince.delete(tabId);
     rt.attempts.delete(tabId);
     rt.lastAttemptAt.delete(tabId);
@@ -775,8 +1221,12 @@ chrome.tabs.onRemoved.addListener((tabId) => {
       if (id === tabId) rt.lastActiveByWindow.delete(windowId);
     }
     await flush();
+    requestSweep();
+    scheduleBadge();
   })().catch((e) => console.warn('TabUnloader remove handling failed', e));
 });
+
+chrome.tabs.onReplaced.addListener(() => scheduleDuplicateBadges());
 
 chrome.windows.onFocusChanged.addListener((windowId) => {
   if (windowId === chrome.windows.WINDOW_ID_NONE) return; // browser unfocused: timers keep running
@@ -796,6 +1246,7 @@ chrome.windows.onFocusChanged.addListener((windowId) => {
     }
     rt.lastActiveByWindow.set(windowId, tab.id);
     await flush();
+    requestSweep(); // the window we left may hold an expired tab
   })().catch((e) => console.warn('TabUnloader focus handling failed', e));
 });
 
@@ -808,4 +1259,8 @@ chrome.storage.onChanged.addListener((changes, area) => {
 });
 
 // First wake of this worker: initialize and schedule recurring work.
+registerTabContextMenus();
 void ensureReady().catch((e) => console.warn('TabUnloader initialization failed', e));
+void ensureReady().then(() => refreshDuplicateBadges()).catch((e) => {
+  console.warn('TabUnloader initial duplicate scan failed', e);
+});

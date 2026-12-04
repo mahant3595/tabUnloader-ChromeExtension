@@ -209,6 +209,28 @@ export function urlExcluded(rawUrl, exclusions) {
   return exclusions.some((p) => hostnameMatches(p, host));
 }
 
+/** Group open tabs by URL, ignoring fragments because they refer to the same page. */
+export function groupDuplicateTabs(tabs) {
+  const byUrl = new Map();
+  for (const tab of tabs || []) {
+    if (!tab || !Number.isInteger(tab.id) || isInternalUrl(tab.url)) continue;
+    const url = safeUrl(tab.url);
+    if (!url) continue;
+    url.hash = '';
+    const key = url.href;
+    const group = byUrl.get(key) || [];
+    group.push(tab);
+    byUrl.set(key, group);
+  }
+
+  return [...byUrl]
+    .filter(([, group]) => group.length > 1)
+    .map(([url, group]) => {
+      group.sort((a, b) => a.id - b.id);
+      return { url, original: group[0], duplicates: group.slice(1) };
+    });
+}
+
 /* ------------------------------------------------------------------ *
  * Tab classification
  * ------------------------------------------------------------------ */
@@ -239,7 +261,7 @@ export function describeTab(tab, ctx) {
 
 /**
  * Full automatic-discard policy for a tab (used by the service worker and the
- * popup's "Unload all eligible" preview). Never allows discarding an active,
+ * popup's per-tab explanation). Never allows discarding an active,
  * already-discarded, internal, protected, excluded, or policy-shielded tab.
  * ctx: { settings, protectedIds, paused }
  */
@@ -256,5 +278,28 @@ export function autoEligible(tab, ctx) {
   if (paused) return { ok: false, reason: 'paused' };
   if (!s.autoUnload) return { ok: false, reason: 'auto-unload-disabled' };
   if (effectiveTimeoutSeconds(s) === 0) return { ok: false, reason: 'timeout-never' };
+  return { ok: true };
+}
+
+/**
+ * Policy for the user's explicit "Unload all eligible inactive tabs" action.
+ *
+ * Pinned-tab protection and the website exclusion list are documented (settings
+ * page, README) as protecting tabs from *automatic* unloading only. An explicit
+ * bulk unload must therefore still be able to unload pinned and excluded tabs —
+ * otherwise the button silently does nothing whenever every inactive tab happens
+ * to be pinned or excluded, and those tabs can never be reclaimed in bulk.
+ * Explicit per-tab protection ("Protect this tab"), audio, active tabs and
+ * browser-internal pages are still respected.
+ * ctx: { settings, protectedIds }
+ */
+export function manualEligible(tab, ctx) {
+  const { settings, protectedIds = new Set() } = ctx || {};
+  const s = settings || DEFAULT_SETTINGS;
+
+  if (!tab || tab.active || tab.discarded) return { ok: false, reason: 'active-or-already-unloaded' };
+  if (isInternalUrl(tab.url)) return { ok: false, reason: 'cannot-be-discarded' };
+  if (protectedIds.has(tab.id)) return { ok: false, reason: 'protected-by-user' };
+  if (s.protectAudio && tab.audible) return { ok: false, reason: 'playing-audio' };
   return { ok: true };
 }

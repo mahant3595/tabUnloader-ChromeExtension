@@ -47,6 +47,12 @@ All tab work is **event-driven**, plus a single `chrome.alarms` sweep every 30 s
 sub-second polling, and the sweep exits *without even querying tabs* when there is nothing to
 do. The dashboard uses `chrome.tabs.query` (pure metadata — it never triggers page loads).
 
+Tab and window events (switching tabs, closing one, focusing another window) also trigger a
+sweep, throttled to one per 10 seconds, so a tab that is already past its timeout is unloaded
+the moment you touch the browser instead of up to 30 s later. The toolbar icon carries a badge
+with the number of tabs that are currently loaded, so the cost is visible without opening the
+popup.
+
 State lives in two places:
 
 - `chrome.storage.local` — user settings (survive restarts).
@@ -62,12 +68,14 @@ Chrome's `runtime.onStartup` fires when the profile starts. TabUnloader then:
 1. Snapshots every open tab as a *restored candidate* (tabs with an opener tab, i.e. tabs the
    user created, are excluded; so is any tab the user activates).
 2. Immediately discards every candidate that Chrome permits discarding.
-3. Keeps guarding the candidates for the next 3 minutes, because Chrome's session restore
-   lazy-loads restored tabs over time. Whenever a candidate starts loading in the background
-   (`tabs.onUpdated` status `loading`), it is discarded right away — up to 3 attempts per
-   page load, with an 8-second cooldown, so it can never loop. If Chrome refuses discards
-   while a load is in flight (which can happen during session restore) and later re-navigates
-   the tab, the next load gets a fresh attempt budget, so the tab cannot stay loaded forever.
+3. Collects candidates for the first 3 minutes and then keeps guarding every restored tab the
+   user never activated for the **whole session**: Chrome's session restore can lazy-load them
+   at any point, and a tab you never opened must go back to being unloaded when it does.
+   Whenever a guarded tab starts loading in the background (`tabs.onUpdated` status
+   `loading`), it is discarded right away. Chrome refuses discards while a navigation is in
+   flight, so retries back off exponentially (8 s up to 5 min) and are never abandoned; every
+   fresh page load resets the backoff. A tab therefore cannot stay loaded forever just because
+   the first few attempts lost the race with Chrome.
 4. If **Load active tab automatically on startup** is OFF (default), even the initially
    selected tab is discarded at the first opportunity after you switch away from it — Chrome
    itself always loads the initially selected tab first and never allows an extension to
@@ -100,6 +108,12 @@ protect/unprotect a tab, apply "Keep This Tab Loaded" (session or permanent, per
 setting), pause automatic unloading for the session, and view per-tab status. Startup
 protection is independent: pausing or disabling automatic unloading never disables it.
 
+Pinned-tab protection and the website exclusion list shield tabs from **automatic**
+unloading only (as the settings page states), so *Unload all eligible inactive tabs* also
+reclaims pinned and excluded pages. It still skips the active tab of each window, browser
+pages, tabs you explicitly protected, and tabs playing audio; the button stays clickable
+whenever inactive tabs exist and reports exactly how many tabs were skipped and why.
+
 ---
 
 ## Installing (unpacked)
@@ -110,10 +124,12 @@ protection is independent: pausing or disabling automatic unloading never disabl
 4. Click **Load unpacked** and select this folder (the one containing `manifest.json`).
 5. Pin the TabUnloader icon for quick access; click ⚙ in the popup to open settings.
 
-Requires Chrome 102+ (for `chrome.storage.session`); the manifest declares `minimum_chrome_version: 105`.
+Requires Chrome 123+ for tab-strip context-menu support; the manifest declares
+`minimum_chrome_version: 123`. Chrome 123+ also provides `chrome.storage.session`.
 
-No permissions prompts appear: the extension requests only `tabs`, `storage`, and `alarms`,
-and no website access.
+The extension requests `tabs`, `storage`, `alarms`, and `contextMenus`. The context-menu
+permission adds the **Unload this tab** item to a tab's right-click menu; no website access
+is requested.
 
 ---
 
@@ -121,6 +137,8 @@ and no website access.
 
 **Popup sections**
 
+- **Toolbar badge** — the number of tabs that are currently loaded, visible without opening
+  the popup.
 - **Header** — extension name and automatic-unloading status (on/paused/off, current timeout).
 - **Startup protection** — status badge (including how many tabs are *waiting for
   activation*) and the "Load active tab automatically on startup" toggle.
@@ -129,17 +147,33 @@ and no website access.
 - **Dashboard** — total / loaded / unloaded / protected tabs, plus waiting-for-activation,
   excluded, and per-session auto/manual/failed discard counters. An optional (clearly
   labeled) rough memory estimate can be enabled in settings.
+- **Duplicate tabs** — tabs with the same URL are grouped in the popup; URL fragments
+  (`#...`) are ignored, but query strings must match. A duplicate receives a red `DUP`
+  badge on the TabUnloader toolbar icon. Right-click a duplicate in the popup to jump to
+  its original or unload that specific tab.
+- **Tab-strip menu** — right-click any tab and choose **Unload this tab** to discard it
+  without opening the popup, or **Toggle tab protection** to protect/unprotect it for the
+  current session. **Protect this tab for 15 minutes** and **Protect this tab for 1 hour**
+  are also available. Timed protections expire automatically; the popup shows the current
+  tab's remaining protection. Protected tabs are skipped by automatic and startup unloading.
+  **Show original tab** appears for duplicate tabs and switches to their original.
+- **Site cleanup** — choose **Unload other tabs on this site** to unload eligible inactive
+  tabs with the same hostname as the clicked tab. It keeps the clicked tab, active tabs,
+  explicitly protected tabs, and audio-playing tabs; subdomains count as separate hosts.
 - **Current tab** — status: *Active and loaded*, *Unloaded*, *Waiting for activation*,
   *Protected*, *Excluded by rules*, or *Cannot be discarded* (browser-internal pages).
-- **Actions** — unload this tab, unload all eligible inactive tabs (two-click confirm),
-  protect/unprotect, keep this tab loaded, open settings.
+- **Actions** — unload this tab, unload all eligible inactive tabs (the button shows how many
+  tabs that is; two-click confirm), protect/unprotect, keep this tab loaded, open settings.
 
 **Note on "Unload this tab":** Chrome documents that `tabs.discard()` does not discard the
 tab currently in focus — and the tab under the popup always is. The button therefore tries
 once, and if Chrome refuses it turns into **"Switch away & unload this tab"** for 6 seconds:
 clicking it again moves you to the neighbouring tab and then unloads the original one (with
 your explicit consent, since changing your selected tab is a visible side effect). The
-inactivity timer remains the fully automatic alternative: just switch away and wait.
+inactivity timer remains the fully automatic alternative: just switch away and wait. From
+the tab-strip context menu, choosing **Unload this tab** is explicit consent to switch to a
+neighbouring tab first when the selected tab is the target; Chrome does not allow unloading
+the only tab in a window.
 
 ---
 
@@ -202,7 +236,13 @@ and [Alarms API](https://developer.chrome.com/docs/extensions/reference/api/alar
 9. **Chrome's own discarding** (Memory Saver / low-memory discard) can discard tabs
    independently. TabUnloader treats `tab.discarded` as ground truth on every sweep, so its
    state tracking stays correct even when Chrome discarded a tab itself.
-10. **Opening a tab group makes Chrome load all of its tabs** — there is no Chrome setting
+10. **Native tab markers are unavailable.** Chrome does not let extensions draw a custom
+    red dot on individual native tabs. Duplicate tabs are marked with a tab-specific
+    TabUnloader toolbar badge and listed in the popup. Right-click a duplicate tab to use
+    *Show original*; right-click any native tab to unload it or toggle session protection.
+    The tab menu can also unload eligible other tabs on the same hostname.
+    When several copies exist, the tab with the lowest Chrome tab ID is treated as the original.
+11. **Opening a tab group makes Chrome load all of its tabs** — there is no Chrome setting
     or supported API to stop those loads from starting. The **group load guard** (on by
     default) re-unloads the group's *inactive* background members immediately after Chrome
     loads them, so only the tab you are actually viewing stays in memory. Tabs you opened
@@ -304,6 +344,26 @@ Manual acceptance tests in Chrome (load the extension unpacked first):
 5. Settings → turn the group load guard off, reopen the group: now every member stays
    loaded, exactly like plain Chrome.
 
+### Test 9 — Duplicate tabs
+
+1. Open a page, then open the same URL in another tab (changing only `#fragment` still
+   counts as the same page; changing the query string does not).
+2. Open the TabUnloader popup: the first tab is listed as *Original*, the other as
+   *Duplicate*, and the duplicate tab's toolbar badge reads `DUP`.
+3. Right-click the duplicate tab in Chrome's tab strip → *Show original tab*: Chrome
+   switches to the original. The same action is also available on the popup's duplicate row.
+4. Right-click the duplicate row → *Unload this tab*: the tab stays open but reloads when
+   activated; the original tab is not unloaded. If the duplicate is active, TabUnloader
+   switches to its original first because Chrome cannot discard the focused tab.
+
+### Test 10 — Site cleanup
+
+1. Open several tabs on one hostname, plus a tab on a subdomain and a different site.
+2. Protect one same-host tab and start audio in another.
+3. Right-click a same-host tab → *Unload other tabs on this site*.
+4. Eligible inactive same-host tabs unload; the clicked tab, active tabs, protected/audio
+   tabs, subdomain tab, and other-site tab remain open and loaded.
+
 ### Squeezing out maximum savings
 
 The popup's **Still loaded** panel explains, per tab, exactly why it is still holding
@@ -335,7 +395,7 @@ footprint is one idle `tabs.query` per 30 s plus event handlers.
 | Symptom | Likely cause / fix |
 | --- | --- |
 | Popup shows "Could not read extension state" | Service worker errored — open `chrome://extensions` → *Service worker* and check the console; reload the extension. |
-| Tabs are not unloading | Check: automatic unloading on, timeout not "Never", not paused, tab not pinned/audio/protected/excluded, tab not active in its window. Popup badge shows the current reason via per-tab status. |
+| Tabs are not unloading | Check: automatic unloading on, timeout not "Never", not paused, tab not pinned/audio/protected/excluded, tab not active in its window. The popup's *Still loaded* list shows the reason per tab. To reclaim pinned/excluded pages too, use *Unload all eligible inactive tabs* — it reports what it skipped and why. |
 | Unloading lags the timeout by ~30 s | Expected — `chrome.alarms` minimum period is 30 s (limitation #4). |
 | Restored tabs still briefly load at startup | Expected platform limitation (#1). Memory is still reclaimed within seconds. |
 | "Unload this tab" reports Chrome refused | Expected for the focused tab (#2). The button then offers "Switch away & unload this tab" — click it again to confirm, or let the inactivity timer handle it. |
@@ -368,7 +428,7 @@ footprint is one idle `tabs.query` per 30 s plus event handlers.
    ```
 
 4. Upload at <https://chrome.google.com/webstore/devconsole>. The store listing must disclose
-   the `tabs`, `storage`, and `alarms` permissions (all justified in the Privacy section of
+   the `tabs`, `storage`, `alarms`, and `contextMenus` permissions (all justified in the Privacy section of
    the options page).
 
 ---
@@ -377,7 +437,7 @@ footprint is one idle `tabs.query` per 30 s plus event handlers.
 
 ```
 tabUnloader/
-├── manifest.json          # MV3 config (permissions: tabs, storage, alarms)
+├── manifest.json          # MV3 config (permissions: tabs, storage, alarms, contextMenus)
 ├── service-worker.js      # background logic (module service worker)
 ├── common.js              # shared settings + classification logic (also unit-tested)
 ├── popup.html / .css / .js

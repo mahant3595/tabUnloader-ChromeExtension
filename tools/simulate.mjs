@@ -10,6 +10,9 @@
  *   6. Fresh install (onInstalled) → existing tabs are NOT discarded.
  *   7. Snapshot message returns accurate counts.
  *   8. Manual bulk unload respects protections; removal cleans state.
+ *   9. Duplicate tabs are marked live, can jump to their original, and unload safely.
+ *  10. Site-specific tab unload only touches eligible tabs on the same hostname.
+ *  11. Timed protection persists, blocks unloading, and expires automatically.
  *
  * Run: node tools/simulate.mjs
  */
@@ -26,12 +29,14 @@ function makeChrome() {
   const L = {
     onStartup: [], onInstalled: [], onMessage: [], onAlarm: [],
     onActivated: [], onCreated: [], onRemoved: [], onUpdated: [],
-    onFocusChanged: [], storageChanged: []
+    onReplaced: [], onFocusChanged: [], onContextMenuClicked: [], storageChanged: []
   };
   const localData = {};
   const sessionData = {};
   const alarms = {};
+  const contextMenuItems = new Map();
   const tabMap = new Map();
+  const badge = { text: '', tabs: new Map() };
 
   const fire = (name, ...args) => L[name].forEach((fn) => void fn(...args));
 
@@ -71,11 +76,30 @@ function makeChrome() {
       onMessage: evt('onMessage'),
       async openOptionsPage() {}
     },
+    contextMenus: {
+      removeAll(callback) {
+        contextMenuItems.clear();
+        callback?.();
+      },
+      create(properties, callback) {
+        contextMenuItems.set(properties.id, { ...properties });
+        callback?.();
+        return properties.id;
+      },
+      update(id, properties, callback) {
+        const existing = contextMenuItems.get(id);
+        if (existing) Object.assign(existing, properties);
+        callback?.();
+      },
+      async refresh() {},
+      onClicked: evt('onContextMenuClicked')
+    },
     tabs: {
       onActivated: evt('onActivated'),
       onCreated: evt('onCreated'),
       onRemoved: evt('onRemoved'),
       onUpdated: evt('onUpdated'),
+      onReplaced: evt('onReplaced'),
       async query(filter = {}) {
         let list = [...tabMap.values()];
         if (filter.active !== undefined) list = list.filter((t) => t.active === filter.active);
@@ -112,9 +136,17 @@ function makeChrome() {
         return { ...t };
       }
     },
+    action: {
+      async setBadgeText({ text, tabId }) {
+        if (Number.isInteger(tabId)) badge.tabs.set(tabId, text ?? '');
+        else badge.text = text ?? '';
+      },
+      async setBadgeBackgroundColor() {}
+    },
     windows: {
       WINDOW_ID_NONE: -1,
-      onFocusChanged: evt('onFocusChanged')
+      onFocusChanged: evt('onFocusChanged'),
+      async update() {}
     }
   };
 
@@ -129,6 +161,7 @@ function makeChrome() {
       const tab = {
         id: props.id,
         windowId: props.windowId ?? 1,
+        index: props.index ?? tabMap.size,
         url: props.url ?? `https://site${props.id}.test/`,
         title: `Tab ${props.id}`,
         active: Boolean(props.active),
@@ -142,9 +175,15 @@ function makeChrome() {
       tabMap.set(tab.id, tab);
       return tab;
     },
-    removeTab(id) { tabMap.delete(id); },
+    removeTab(id) { tabMap.delete(id); badge.tabs.delete(id); },
     tab(id) { return tabMap.get(id); },
     all() { return [...tabMap.values()]; },
+    get badgeText() { return badge.text; },
+    getTabBadgeText(id) { return badge.tabs.get(id) ?? badge.text; },
+    contextMenu(id) { return contextMenuItems.get(id); },
+    clickContextMenu(tabId, menuItemId = 'tabunloader-unload-tab') {
+      fire('onContextMenuClicked', { menuItemId }, tabMap.get(tabId));
+    },
     setActive(id, windowId = 1) {
       for (const t of tabMap.values()) if (t.windowId === windowId) t.active = t.id === id;
       fire('onActivated', { tabId: id, windowId });
@@ -292,18 +331,35 @@ assert('S7: breakdown explains the excluded tab',
 assert('S7: breakdown marks the active tab',
   (snap?.loadedTabs || []).some((x) => x.active === true && x.host === 'a.test'), JSON.stringify(snap?.loadedTabs));
 
-/* --- Scenario 8: bulk unload respects protections; removal cleans state --- */
-t2.tab(2).pinned = true; // pinned protection is on by default
+/* --- Scenario 8: bulk unload vs protections; removal cleans state --- */
+// Pinned tabs and excluded sites are protected from *automatic* unloading only
+// (see the settings page). The explicit bulk unload must still reclaim them —
+// otherwise "Unload all" goes dead whenever they are all that is loaded.
+t2.tab(2).pinned = true;
+snap = await t2.message({ type: 'snapshot' });
+assert('S8: pinned + excluded tabs are counted as manually unloadable', snap?.counts?.unloadable === 2, JSON.stringify(snap?.counts));
+assert('S8: candidates cover every loaded inactive tab', snap?.counts?.candidates === 2, JSON.stringify(snap?.counts));
+
 let bulk = await t2.message({ type: 'unloadAll' });
-assert('S8: unloadAll skips pinned tab', bulk?.discarded === 0 && !t2.tab(2).discarded, JSON.stringify(bulk));
-t2.tab(2).pinned = false;
-bulk = await t2.message({ type: 'unloadAll' });
-assert('S8: unloadAll discards the eligible tab only', bulk?.discarded === 1 && bulk?.failed === 0, JSON.stringify(bulk));
-assert('S8: excluded tab still loaded', !t2.tab(3).discarded);
+assert('S8: bulk unload reclaims a pinned tab', t2.tab(2).discarded, JSON.stringify(bulk));
+assert('S8: bulk unload reclaims an excluded tab', t2.tab(3).discarded, JSON.stringify(bulk));
 assert('S8: active tab still loaded', !t2.tab(1).discarded);
+assert('S8: busy tabs report 2 discarded, 0 failed', bulk?.discarded === 2 && bulk?.failed === 0, JSON.stringify(bulk));
+
+// Explicit per-tab protection is still honoured by the manual action.
+t2.activate(2); // the user opens the unloaded tab again → Chrome reloads it
+await settle(40);
+await t2.message({ type: 'setProtected', tabId: 2, value: true });
+t2.setActive(1);
+await settle(40);
+bulk = await t2.message({ type: 'unloadAll' });
+assert('S8: user-protected tab is not unloaded', !t2.tab(2).discarded, JSON.stringify(bulk));
+assert('S8: skipped tabs are reported with a reason', bulk?.skipped === 1 && /protected/i.test(bulk?.skippedText || ''), JSON.stringify(bulk));
 
 snap = await t2.message({ type: 'snapshot' });
 assert('S8: nothing eligible remains', snap?.counts?.unloadable === 0, `got ${snap?.counts?.unloadable}`);
+assert('S8: the protected tab is still a candidate (button stays enabled)', snap?.counts?.candidates === 1, JSON.stringify(snap?.counts));
+await t2.message({ type: 'setProtected', tabId: 2, value: false });
 
 t2.removeTab(4);
 t2.fire('onRemoved', 4, { windowId: 1, isWindowClosing: false });
@@ -410,6 +466,260 @@ await settle(60);
 t4.updateStatus(2, 'complete');
 await settle(60);
 assert('S11: with the guard off, group loads behave like plain Chrome', !t4.tab(2).discarded);
+
+/* =================================================================== *
+ * Instance 6: restored tabs stay guarded for the whole session, the badge
+ * reports the loaded-tab count, and tab events sweep without waiting for the
+ * 30 s alarm
+ * =================================================================== */
+const m6 = makeChrome();
+globalThis.chrome = m6.chrome;
+await import('../service-worker.js?session');
+await settle();
+
+const t6 = m6.__test;
+t6.addTab({ id: 1, url: 'https://one.test/', active: true });
+t6.addTab({ id: 2, url: 'https://two.test/' });
+t6.addTab({ id: 3, url: 'https://three.test/' });
+await settle();
+t6.startup();
+await settle(80);
+assert('S13: restored tabs unloaded at startup', t6.tab(2).discarded && t6.tab(3).discarded);
+assert('S13: badge shows the loaded tab count', t6.badgeText === '1', `got ${t6.badgeText}`);
+
+// Long after the 3-minute collection window, Chrome re-navigates a restored tab
+// the user never opened: it must go back to being unloaded.
+advance(10 * 60 * 1000);
+t6.updateStatus(2, 'loading');
+await settle(80);
+assert('S13: a restored tab re-loaded later is unloaded again', t6.tab(2).discarded);
+
+// Switching tabs sweeps immediately once the timeout has elapsed (no alarm tick).
+const m7 = makeChrome();
+globalThis.chrome = m7.chrome;
+await import('../service-worker.js?event-sweep');
+await settle();
+
+const t7 = m7.__test;
+t7.addTab({ id: 1, url: 'https://a.test/', active: true });
+t7.addTab({ id: 2, url: 'https://b.test/' });
+await settle();
+await m7.chrome.storage.local.set({ settings: { version: 1, inactivitySeconds: 30 } });
+await settle(80);
+advance(31 * 1000);
+t7.setActive(1); // the user activates the tab they are already on
+await settle(80);
+assert('S14: a tab event unloads an expired tab without waiting for the alarm', t7.tab(2).discarded);
+assert('S14: the active tab is still loaded', !t7.tab(1).discarded);
+
+/* =================================================================== *
+ * Duplicate tabs: live badges, original navigation, and per-tab unloading
+ * =================================================================== */
+const m8 = makeChrome();
+globalThis.chrome = m8.chrome;
+await import('../service-worker.js?duplicates');
+await settle();
+
+const t8 = m8.__test;
+for (const tab of [
+  { id: 1, url: 'https://same.test/page#top', active: true },
+  { id: 2, url: 'https://same.test/page#details' },
+  { id: 3, url: 'https://same.test/page?mode=other' }
+]) {
+  const created = t8.addTab(tab);
+  t8.fire('onCreated', created);
+}
+await settle(250);
+
+let duplicateSnapshot = await t8.message({ type: 'snapshot' });
+assert('S15: duplicate snapshot groups matching URLs while ignoring fragments',
+  duplicateSnapshot?.duplicateGroups?.length === 1 &&
+  duplicateSnapshot.duplicateGroups[0].original.id === 1 &&
+  duplicateSnapshot.duplicateGroups[0].duplicates[0].id === 2);
+assert('S15: only the duplicate tab receives a DUP badge', t8.getTabBadgeText(2) === 'DUP');
+assert('S15: query variants are not considered duplicates', t8.getTabBadgeText(3) !== 'DUP');
+
+const showOriginal = await t8.message({ type: 'showOriginal', tabId: 2 });
+await settle();
+assert('S15: show-original activates the matching original tab', showOriginal?.ok && t8.tab(1).active);
+t8.setActive(2);
+await settle();
+const unloadSpecific = await t8.message({ type: 'unloadTab', tabId: 2 });
+assert('S15: per-tab unload discards only the selected duplicate',
+  unloadSpecific?.ok && t8.tab(2).discarded && !t8.tab(3).discarded && t8.tab(1).active);
+
+const newDuplicate = t8.addTab({ id: 4, url: 'https://same.test/page#bottom' });
+t8.fire('onCreated', newDuplicate);
+await settle(250);
+assert('S15: opening a duplicate updates its badge live', t8.getTabBadgeText(4) === 'DUP');
+
+t8.tab(3).url = 'https://same.test/page#new-location';
+t8.fire('onUpdated', 3, { url: t8.tab(3).url, status: 'complete' }, t8.tab(3));
+await settle(250);
+duplicateSnapshot = await t8.message({ type: 'snapshot' });
+assert('S15: navigating an existing tab into a duplicate URL is detected',
+  duplicateSnapshot?.duplicateGroups?.[0]?.duplicates.some((tab) => tab.id === 3));
+
+t8.removeTab(1);
+t8.fire('onRemoved', 1, { windowId: 1, isWindowClosing: false });
+await settle(250);
+assert('S15: closing an original promotes the next tab and clears its DUP badge',
+  t8.getTabBadgeText(2) !== 'DUP');
+
+for (const tabId of [2, 3, 4]) {
+  t8.removeTab(tabId);
+  t8.fire('onRemoved', tabId, { windowId: 1, isWindowClosing: false });
+}
+await settle(250);
+assert('S15: closing duplicates clears the remaining DUP badges', t8.getTabBadgeText(3) !== 'DUP');
+
+/* =================================================================== *
+ * Tab-strip context menu: unload any tab without opening the popup
+ * =================================================================== */
+const m9 = makeChrome();
+globalThis.chrome = m9.chrome;
+await import('../service-worker.js?tab-context-menu');
+await settle();
+
+const t9 = m9.__test;
+t9.installed('install');
+await settle();
+const unloadMenu = t9.contextMenu('tabunloader-unload-tab');
+assert('S16: unload action is registered on tab-strip context menus',
+  unloadMenu?.contexts?.length === 1 && unloadMenu.contexts[0] === 'tab');
+const protectionMenu = t9.contextMenu('tabunloader-toggle-protection');
+assert('S16: protection toggle is registered on tab-strip context menus',
+  protectionMenu?.contexts?.length === 1 && protectionMenu.contexts[0] === 'tab');
+
+t9.addTab({ id: 1, url: 'https://active.test/', active: true });
+t9.addTab({ id: 2, url: 'https://next.test/' });
+t9.addTab({ id: 3, url: 'https://background.test/' });
+t9.clickContextMenu(3, 'tabunloader-toggle-protection');
+await settle(60);
+let contextSnapshot = await t9.message({ type: 'snapshot' });
+assert('S16: right-click protection toggle protects the chosen tab',
+  contextSnapshot?.protectedIds?.includes(3));
+t9.clickContextMenu(3, 'tabunloader-toggle-protection');
+await settle(60);
+contextSnapshot = await t9.message({ type: 'snapshot' });
+assert('S16: right-click protection toggle restores normal rules',
+  !contextSnapshot?.protectedIds?.includes(3));
+
+t9.clickContextMenu(3);
+await settle(80);
+assert('S16: right-click unload discards the chosen background tab', t9.tab(3).discarded);
+assert('S16: right-click unload leaves the selected tab alone', !t9.tab(1).discarded);
+
+t9.clickContextMenu(1);
+await settle(80);
+assert('S16: unloading the selected tab switches away first', t9.tab(1).discarded && t9.tab(2).active);
+
+const duplicateMenuTab = t9.addTab({ id: 4, url: 'https://next.test/' });
+t9.clickContextMenu(4, 'tabunloader-show-original');
+await settle(80);
+assert('S16: native show-original action activates the original tab', t9.tab(2).active);
+
+/* =================================================================== *
+ * Site cleanup: unload only other tabs on the exact same hostname
+ * =================================================================== */
+const m10 = makeChrome();
+globalThis.chrome = m10.chrome;
+await import('../service-worker.js?site-unload');
+await settle();
+
+const t10 = m10.__test;
+t10.installed('install');
+await settle();
+assert('S17: site-unload action is registered on tab-strip context menus',
+  t10.contextMenu('tabunloader-unload-site-tabs')?.contexts?.[0] === 'tab');
+t10.addTab({ id: 1, url: 'https://example.com/current', active: true });
+t10.addTab({ id: 2, url: 'https://example.com/other' });
+t10.addTab({ id: 3, url: 'https://example.com/protected' });
+t10.addTab({ id: 4, url: 'https://sub.example.com/page' });
+t10.addTab({ id: 5, url: 'https://other.test/page' });
+t10.addTab({ id: 6, url: 'https://example.com/audio', audible: true });
+await t10.message({ type: 'setProtected', tabId: 3, value: true });
+t10.clickContextMenu(1, 'tabunloader-unload-site-tabs');
+await settle(100);
+assert('S17: site unload discards matching inactive tabs', t10.tab(2).discarded);
+assert('S17: site unload respects explicit protection and audio', !t10.tab(3).discarded && !t10.tab(6).discarded);
+assert('S17: site unload leaves other hosts and the selected tab alone',
+  !t10.tab(1).discarded && !t10.tab(4).discarded && !t10.tab(5).discarded);
+
+/* =================================================================== *
+ * Timed protection: persisted expiry blocks auto-unload, then expires
+ * =================================================================== */
+const m11 = makeChrome();
+globalThis.chrome = m11.chrome;
+await import('../service-worker.js?timed-protection');
+await settle();
+
+const t11 = m11.__test;
+t11.installed('install');
+await settle();
+assert('S18: timed protection presets are registered',
+  t11.contextMenu('tabunloader-protect-15-minutes')?.contexts?.[0] === 'tab' &&
+  t11.contextMenu('tabunloader-protect-1-hour')?.contexts?.[0] === 'tab');
+t11.addTab({ id: 1, url: 'https://active.test/', active: true });
+t11.addTab({ id: 2, url: 'https://protected.test/' });
+await m11.chrome.storage.local.set({
+  settings: { version: 1, autoUnload: true, inactivitySeconds: 30, startupProtection: false }
+});
+await settle(60);
+
+t11.clickContextMenu(2, 'tabunloader-protect-15-minutes');
+await settle(60);
+let timedSnapshot = await t11.message({ type: 'snapshot' });
+assert('S18: timed protection records a persisted expiration',
+  timedSnapshot?.protectedIds?.includes(2) &&
+  timedSnapshot?.protectionExpiry?.[2] === t11.sessionData.tuRuntime.protectionExpiry[2]);
+advance(31 * 1000);
+await t11.alarmTick();
+await settle(60);
+assert('S18: timed-protected tab is not auto-unloaded', !t11.tab(2).discarded);
+
+advance(15 * 60 * 1000);
+await t11.alarmTick();
+await settle(80);
+timedSnapshot = await t11.message({ type: 'snapshot' });
+assert('S18: protection expires and normal unloading resumes',
+  t11.tab(2).discarded &&
+  !timedSnapshot?.protectedIds?.includes(2) &&
+  timedSnapshot?.protectionExpiry?.[2] === undefined);
+
+/* =================================================================== *
+ * Instance 5: automatic unloading must recover from repeated refusals
+ * (Chrome refuses discards while a navigation is in flight; the tab used to
+ * be abandoned forever after three failed attempts and stayed loaded all
+ * session — the "some tabs are still loaded" report)
+ * =================================================================== */
+const m5 = makeChrome();
+globalThis.chrome = m5.chrome;
+await import('../service-worker.js?retry');
+await settle();
+
+const t5 = m5.__test;
+t5.refuseWhileLoading = true;
+t5.addTab({ id: 1, url: 'https://active.test/', active: true });
+t5.addTab({ id: 2, url: 'https://slow.test/', status: 'loading' });
+await settle();
+await m5.chrome.storage.local.set({ settings: { version: 1, inactivitySeconds: 30 } });
+await settle(80);
+
+for (let i = 0; i < 8; i += 1) {
+  advance(31 * 1000);
+  await t5.alarmTick();
+  await settle(60);
+}
+assert('S12: a stuck load keeps the tab loaded while Chrome refuses', !t5.tab(2).discarded);
+
+// The page settles without any new navigation event; the next sweep must retry.
+t5.tab(2).status = 'complete';
+advance(6 * 60 * 1000);
+await t5.alarmTick();
+await settle(80);
+assert('S12: automatic unload recovers instead of giving up', t5.tab(2).discarded);
+assert('S12: the active tab was never touched', !t5.tab(1).discarded);
 
 /* ---------------- report ---------------- */
 Date.now = realDateNow;

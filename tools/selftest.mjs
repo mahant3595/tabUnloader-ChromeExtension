@@ -13,7 +13,9 @@ import {
   urlExcluded,
   isInternalUrl,
   describeTab,
-  autoEligible
+  autoEligible,
+  manualEligible,
+  groupDuplicateTabs
 } from '../common.js';
 
 let failures = 0;
@@ -76,6 +78,21 @@ check('desc pinned protected', describeTab({ ...base, pinned: true }, ctx).state
 check('desc audio protected', describeTab({ ...base, audible: true }, ctx).state, 'protected');
 check('desc auto-off', describeTab(base, { ...ctx, settings: normalizeSettings({ autoUnload: false }) }).state, 'auto-off');
 
+/* duplicate tabs */
+const duplicateGroups = groupDuplicateTabs([
+  { id: 8, url: 'https://example.com/page#details' },
+  { id: 4, url: 'https://example.com/page#top' },
+  { id: 9, url: 'https://example.com/page?mode=other' },
+  { id: 10, url: 'chrome://settings' }
+]);
+check('duplicate fragments share one page', duplicateGroups.length, 1);
+check('duplicate chooses the earliest tab id as original', duplicateGroups[0]?.original.id, 4);
+check('duplicate group excludes the original', duplicateGroups[0]?.duplicates.map((tab) => tab.id), [8]);
+check('different query strings are not duplicates', duplicateGroups[0]?.url, 'https://example.com/page');
+check('internal pages are excluded from duplicate detection', groupDuplicateTabs([
+  { id: 1, url: 'chrome://settings' }, { id: 2, url: 'chrome://settings' }
+]).length, 0);
+
 /* eligibility */
 check('active ineligible', autoEligible({ ...base, active: true }, ctx).reason, 'active-or-already-unloaded');
 check('discarded ineligible', autoEligible({ ...base, discarded: true }, ctx).reason, 'active-or-already-unloaded');
@@ -86,6 +103,20 @@ check('paused ineligible', autoEligible(base, { ...ctx, paused: true }).reason, 
 check('never ineligible', autoEligible(base, { ...ctx, settings: normalizeSettings({ inactivitySeconds: 0 }) }).reason, 'timeout-never');
 check('plain tab eligible', autoEligible(base, ctx).ok, true);
 check('unpinned ok when protectPinned off', autoEligible({ ...base, pinned: true }, { ...ctx, settings: normalizeSettings({ protectPinned: false }) }).ok, true);
+
+/* manual bulk-unload policy: automatic-only protections must not block it */
+check('manual: active ineligible', manualEligible({ ...base, active: true }, ctx).reason, 'active-or-already-unloaded');
+check('manual: discarded ineligible', manualEligible({ ...base, discarded: true }, ctx).reason, 'active-or-already-unloaded');
+check('manual: internal ineligible', manualEligible({ ...base, url: 'chrome://settings' }, ctx).reason, 'cannot-be-discarded');
+check('manual: user-protected ineligible', manualEligible(base, { ...ctx, protectedIds: new Set([7]) }).reason, 'protected-by-user');
+check('manual: audible ineligible', manualEligible({ ...base, audible: true }, ctx).reason, 'playing-audio');
+check('manual: pinned tab unloadable', manualEligible({ ...base, pinned: true }, ctx).ok, true);
+check('manual: excluded tab unloadable', manualEligible(base, { ...ctx, settings: normalizeSettings({ exclusions: ['site.com'] }) }).ok, true);
+check(
+  'manual: ignores automatic-switch settings',
+  manualEligible(base, { ...ctx, paused: true, settings: normalizeSettings({ autoUnload: false, inactivitySeconds: 0 }) }).ok,
+  true
+);
 
 /* default settings sanity */
 check('default exclusions empty', DEFAULT_SETTINGS.exclusions.length, 0);

@@ -147,6 +147,43 @@ function render() {
     $('loaded-tip').classList.toggle('hidden', !(settings.inactivitySeconds > 30 || settings.customMode));
   }
 
+  const duplicateGroups = Array.isArray(snapshot?.duplicateGroups) ? snapshot.duplicateGroups : [];
+  const duplicateList = $('duplicate-list');
+  duplicateList.textContent = '';
+  $('duplicate-count').textContent = String(
+    duplicateGroups.reduce((count, group) => count + group.duplicates.length, 0)
+  );
+  $('duplicate-empty').classList.toggle('hidden', duplicateGroups.length > 0);
+  for (const group of duplicateGroups) {
+    const original = document.createElement('li');
+    original.className = 'duplicate-row original-row';
+    const originalLabel = document.createElement('span');
+    originalLabel.className = 'duplicate-label';
+    originalLabel.textContent = 'Original';
+    const originalInfo = document.createElement('span');
+    originalInfo.className = 'duplicate-info';
+    originalInfo.textContent = group.original.title || group.original.url;
+    originalInfo.title = group.original.url;
+    original.append(originalLabel, originalInfo);
+    duplicateList.appendChild(original);
+
+    for (const tab of group.duplicates) {
+      const row = document.createElement('li');
+      row.className = 'duplicate-row duplicate-tab-row';
+      row.dataset.role = 'duplicate';
+      row.dataset.tabId = String(tab.id);
+      const label = document.createElement('span');
+      label.className = 'duplicate-label';
+      label.textContent = 'Duplicate';
+      const info = document.createElement('span');
+      info.className = 'duplicate-info';
+      info.textContent = tab.title || tab.url;
+      info.title = tab.url;
+      row.append(label, info);
+      duplicateList.appendChild(row);
+    }
+  }
+
   const memEl = $('memory-estimate');
   if (settings.showMemoryEstimate) {
     memEl.classList.remove('hidden');
@@ -165,16 +202,30 @@ function render() {
     badge.className = 'badge warn';
     $('tab-title').textContent = 'No active tab found';
     $('tab-url').textContent = '';
+    $('protection-expiry').classList.add('hidden');
   } else {
     const desc = describeTab(currentTab, {
       settings,
       protectedIds: protectedSet(),
       loadedIds: loadedSet()
     });
-    badge.textContent = desc.label;
-    badge.className = `badge ${badgeClassFor(desc.state)}`;
+    const duplicateIds = new Set(
+      duplicateGroups.flatMap((group) => group.duplicates.map((tab) => tab.id))
+    );
+    badge.textContent = duplicateIds.has(currentTab.id) ? 'Duplicate tab' : desc.label;
+    badge.className = `badge ${duplicateIds.has(currentTab.id) ? 'warn' : badgeClassFor(desc.state)}`;
     $('tab-title').textContent = currentTab.title || '(untitled)';
     $('tab-url').textContent = currentTab.url || '';
+    const expiresAt = Number(snapshot?.protectionExpiry?.[currentTab.id]);
+    const expiryNote = $('protection-expiry');
+    if (protectedSet().has(currentTab.id) && expiresAt > Date.now()) {
+      expiryNote.textContent = `Temporary protection expires in ${formatTimeout(
+        Math.max(1, Math.ceil((expiresAt - Date.now()) / 1000))
+      )}.`;
+      expiryNote.classList.remove('hidden');
+    } else {
+      expiryNote.classList.add('hidden');
+    }
   }
 
   // Actions
@@ -189,11 +240,17 @@ function render() {
 
   const unloadAll = $('unload-all');
   const confirming = Date.now() < confirmAllUntil;
+  const eligibleCount = counts.unloadable ?? 0;
   unloadAll.textContent = confirming
     ? 'Confirm: unload them now'
-    : 'Unload all eligible inactive tabs';
+    : eligibleCount > 0
+      ? `Unload ${eligibleCount} inactive tab${eligibleCount === 1 ? '' : 's'}`
+      : 'Unload all eligible inactive tabs';
   unloadAll.classList.toggle('danger', confirming);
-  unloadAll.disabled = (counts.unloadable ?? 0) === 0 && !confirming;
+  // Stay clickable whenever there is anything to act on: protections can leave
+  // nothing eligible, and the click then reports what was skipped and why
+  // instead of leaving a dead button (which looked like "no tabs are loaded").
+  unloadAll.disabled = (counts.candidates ?? 0) === 0 && !confirming;
 
   const protectBtn = $('protect-current');
   const isProtected = currentTab ? protectedSet().has(currentTab.id) : false;
@@ -243,6 +300,15 @@ async function refresh() {
   const [tab] = await chrome.tabs.query({ active: true, lastFocusedWindow: true });
   currentTab = tab || null;
   render();
+}
+
+let duplicateRefreshTimer = null;
+function schedulePopupRefresh() {
+  if (duplicateRefreshTimer !== null) clearTimeout(duplicateRefreshTimer);
+  duplicateRefreshTimer = setTimeout(() => {
+    duplicateRefreshTimer = null;
+    void refresh();
+  }, 150);
 }
 
 /* ---------------- events ---------------- */
@@ -298,7 +364,8 @@ $('unload-current').addEventListener('click', async () => {
 });
 
 $('unload-all').addEventListener('click', async () => {
-  if (Date.now() >= confirmAllUntil) {
+  // Only ask for confirmation when the click will actually unload something.
+  if ((snapshot?.counts?.unloadable ?? 0) > 0 && Date.now() >= confirmAllUntil) {
     confirmAllUntil = Date.now() + 5000;
     feedback('Click again to confirm — eligible inactive tabs will be unloaded (never the active one).', 'info');
     render();
@@ -308,7 +375,10 @@ $('unload-all').addEventListener('click', async () => {
   confirmAllUntil = 0;
   const res = await send({ type: 'unloadAll' });
   if (res?.ok) {
-    feedback(`${res.discarded} tab(s) unloaded · ${res.failed} could not be unloaded.`, res.failed ? 'info' : 'ok');
+    const parts = [`${res.discarded} tab(s) unloaded`];
+    if (res.failed) parts.push(`${res.failed} could not be unloaded`);
+    if (res.skipped) parts.push(`${res.skipped} skipped (${res.skippedText})`);
+    feedback(parts.join(' · '), res.failed || res.skipped ? 'info' : 'ok');
   } else {
     feedback(res?.message || 'Unload-all failed.', 'err');
   }
@@ -339,6 +409,44 @@ $('keep-loaded').addEventListener('click', async () => {
 
 $('open-options').addEventListener('click', () => void chrome.runtime.openOptionsPage());
 
+$('duplicate-list').addEventListener('contextmenu', (event) => {
+  const row = event.target.closest('.duplicate-tab-row');
+  if (!row) return;
+  event.preventDefault();
+  const menu = $('duplicate-context-menu');
+  menu.dataset.tabId = row.dataset.tabId;
+  menu.classList.remove('hidden');
+  const bounds = menu.getBoundingClientRect();
+  menu.style.left = `${Math.max(4, Math.min(event.clientX, window.innerWidth - bounds.width - 4))}px`;
+  menu.style.top = `${Math.max(4, Math.min(event.clientY, window.innerHeight - bounds.height - 4))}px`;
+});
+
+$('duplicate-context-menu').addEventListener('click', async (event) => {
+  const button = event.target.closest('button[data-action]');
+  if (!button) return;
+  const menu = $('duplicate-context-menu');
+  const tabId = Number(menu.dataset.tabId);
+  const action = button.dataset.action;
+  menu.classList.add('hidden');
+  const result = await send({ type: action, tabId });
+  if (action === 'showOriginal') {
+    feedback(result?.ok ? 'Moved to the original tab.' : result?.message || 'Could not find the original tab.', result?.ok ? 'ok' : 'err');
+  } else {
+    feedback(result?.message || (result?.ok ? 'Tab unloaded.' : 'Could not unload the tab.'), result?.ok ? 'ok' : 'err');
+    await refresh();
+  }
+});
+
+document.addEventListener('click', (event) => {
+  if (!event.target.closest('#duplicate-context-menu')) {
+    $('duplicate-context-menu').classList.add('hidden');
+  }
+});
+
+document.addEventListener('keydown', (event) => {
+  if (event.key === 'Escape') $('duplicate-context-menu').classList.add('hidden');
+});
+
 $('copy-diagnostics').addEventListener('click', async () => {
   await refresh(); // make sure the snapshot is current
   const desc = currentTab
@@ -368,6 +476,12 @@ chrome.storage.onChanged.addListener((changes, area) => {
     settings = normalizeSettings(changes[SETTINGS_KEY].newValue);
     render();
   }
+});
+
+chrome.tabs.onCreated.addListener(schedulePopupRefresh);
+chrome.tabs.onRemoved.addListener(schedulePopupRefresh);
+chrome.tabs.onUpdated.addListener((_tabId, changeInfo) => {
+  if (changeInfo.url || changeInfo.status === 'complete') schedulePopupRefresh();
 });
 
 void refresh();

@@ -89,6 +89,17 @@
         <p class="muted small hidden" id="memory-estimate"></p>
       </section>
 
+      <!-- Tabs with the same page open -->
+      <section class="card section" id="duplicate-section" aria-labelledby="duplicate-heading">
+        <div class="row between">
+          <h2 id="duplicate-heading">Duplicate tabs</h2>
+          <span id="duplicate-count" class="badge">0</span>
+        </div>
+        <p id="duplicate-empty" class="muted small">No duplicate tabs found.</p>
+        <ul id="duplicate-list" class="duplicate-list"></ul>
+        <p class="muted small duplicate-tip">Right-click a duplicate to show its original or unload that tab.</p>
+      </section>
+
       <!-- Still loaded: why each tab is holding memory -->
       <section class="card section hidden" id="loaded-section" aria-labelledby="loaded-heading">
         <h2 id="loaded-heading">Still loaded</h2>
@@ -107,6 +118,7 @@
         </div>
         <p id="tab-title" class="tab-title">–</p>
         <p id="tab-url" class="muted small truncate">–</p>
+        <p id="protection-expiry" class="muted small hidden"></p>
       </section>
 
       <!-- Actions -->
@@ -132,6 +144,11 @@
 
       <div id="feedback" class="feedback" role="status" aria-live="polite"></div>
     </main>
+
+    <div id="duplicate-context-menu" class="duplicate-context-menu hidden" role="menu" aria-label="Duplicate tab actions">
+      <button class="btn" type="button" role="menuitem" data-action="showOriginal">Show original</button>
+      <button class="btn" type="button" role="menuitem" data-action="unloadTab">Unload this tab</button>
+    </div>
 
     <script type="module" src="popup.js"></script>
   </body>

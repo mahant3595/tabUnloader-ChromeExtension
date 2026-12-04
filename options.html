@@ -98,7 +98,8 @@
               </li>
               <li>
                 Chrome may lazy-load restored tabs over time; whenever a restored tab starts loading
-                in the background, TabUnloader discards it (up to 3 attempts per tab).
+                in the background, TabUnloader discards it, retrying with a growing backoff for as
+                long as Chrome keeps refusing while a load is in flight.
               </li>
               <li>
                 Chrome eagerly loads <em>every</em> tab inside a tab group when you open the group —
@@ -142,6 +143,9 @@
             Chrome cannot reliably detect unsaved form data, active video calls, or background
             work, so those situations are protected only when they surface as pinned/audio tabs or
             through rules you add here. The active tab is never unloaded automatically.
+            Pinned-tab protection and website exclusions stop <em>automatic</em> unloading only:
+            “Unload all eligible inactive tabs” in the popup still unloads those tabs, and reports
+            how many it skipped and why.
           </p>
         </section>
 
@@ -209,8 +213,9 @@
             <li>No analytics, tracking, or advertisements; no third-party dependencies.</li>
             <li>
               Permissions used: <code>tabs</code> (inspect tab state and discard tabs),
-              <code>storage</code> (settings), <code>alarms</code> (scheduled sweeps). No website
-              access permissions are requested.
+              <code>storage</code> (settings), <code>alarms</code> (scheduled sweeps), and
+              <code>contextMenus</code> (add unload, timed protection, site-cleanup, and duplicate navigation actions to a tab’s right-click menu).
+              No website access permissions are requested.
             </li>
             <li>
               Warning: discarding a tab frees memory but discards the page's JavaScript state —

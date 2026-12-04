@@ -36,6 +36,7 @@ try {
   const manifest = JSON.parse(readFileSync(join(ROOT, 'manifest.json'), 'utf8'));
   const checks = [
     [manifest.manifest_version === 3, 'manifest_version must be 3'],
+    [manifest.minimum_chrome_version === '123', 'minimum_chrome_version must be 123 for tab context menus'],
     [typeof manifest.background?.service_worker === 'string', 'background.service_worker missing'],
     [manifest.background?.type === 'module', 'background type must be module'],
     [Array.isArray(manifest.permissions), 'permissions must be an array'],
@@ -49,7 +50,7 @@ try {
 
   const perms = new Set(manifest.permissions);
   for (const p of perms) {
-    if (!['tabs', 'storage', 'alarms'].includes(p)) fail(`unexpected permission: ${p}`);
+    if (!['tabs', 'storage', 'alarms', 'contextMenus'].includes(p)) fail(`unexpected permission: ${p}`);
   }
   for (const icon of Object.values(manifest.icons || {})) {
     try {
