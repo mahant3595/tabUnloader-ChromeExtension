@@ -163,11 +163,24 @@ main {
   overflow-y: auto;
 }
 
+.duplicate-group-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 2px 4px 0;
+}
+
+.duplicate-group-close {
+  flex: 0 0 auto;
+  padding: 4px 7px;
+}
+
 .duplicate-row {
   display: flex;
   align-items: center;
-  gap: 8px;
-  padding: 5px 6px;
+  gap: 4px;
+  padding: 3px 4px;
   background: var(--surface-2);
   border-radius: 6px;
   font-size: 12px;
@@ -175,6 +188,30 @@ main {
 
 .duplicate-tab-row {
   cursor: context-menu;
+}
+
+.duplicate-open {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex: 1;
+  min-width: 0;
+  padding: 3px 4px;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.duplicate-open:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+
+.duplicate-open:hover {
+  color: var(--accent);
 }
 
 .duplicate-label {
@@ -187,14 +224,52 @@ main {
 }
 
 .duplicate-info {
+  flex: 1;
   min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
 
+.duplicate-action {
+  display: inline-flex;
+  flex: 0 0 28px;
+  align-items: center;
+  justify-content: center;
+  width: 28px;
+  height: 28px;
+  padding: 4px;
+  border: 1px solid transparent;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--muted);
+  cursor: pointer;
+}
+
+.duplicate-action:hover {
+  border-color: var(--border);
+  background: var(--surface);
+  color: var(--accent);
+}
+
+.duplicate-action.duplicate-close:hover {
+  color: var(--err);
+}
+
+.duplicate-action svg {
+  display: block;
+}
+
 .duplicate-tip {
   margin: 8px 0 0;
+}
+
+.undo-closed-row {
+  margin: 0 0 8px;
+}
+
+.undo-buttons {
+  flex: 0 0 auto;
 }
 
 .duplicate-context-menu {

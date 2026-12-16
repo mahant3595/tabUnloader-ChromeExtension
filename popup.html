@@ -95,9 +95,19 @@
           <h2 id="duplicate-heading">Duplicate tabs</h2>
           <span id="duplicate-count" class="badge">0</span>
         </div>
+        <div id="undo-closed-row" class="row between undo-closed-row hidden">
+          <span id="last-closed-title" class="muted small truncate"></span>
+          <div class="row undo-buttons">
+            <button id="undo-close-tab" class="btn compact" type="button">Undo</button>
+            <button id="redo-close-tab" class="btn compact" type="button">Redo</button>
+          </div>
+        </div>
         <p id="duplicate-empty" class="muted small">No duplicate tabs found.</p>
         <ul id="duplicate-list" class="duplicate-list"></ul>
-        <p class="muted small duplicate-tip">Right-click a duplicate to show its original or unload that tab.</p>
+        <p class="muted small duplicate-tip">
+          Click a tab title or eye to open it. Use the star to keep one tab and close the rest,
+          Close all to keep the original, or the bin to close one tab.
+        </p>
       </section>
 
       <!-- Still loaded: why each tab is holding memory -->
@@ -131,8 +141,8 @@
           <button id="keep-loaded" class="btn" type="button">Keep this tab loaded</button>
         </div>
         <p class="muted small">
-          Tabs are never closed — unloading only frees memory, and the page reloads when you
-          activate the tab again.
+          Unloading keeps a tab open and reloads its page when activated. Closing a tab removes
+          it from the tab strip.
         </p>
       </section>
 

@@ -50,7 +50,7 @@ try {
 
   const perms = new Set(manifest.permissions);
   for (const p of perms) {
-    if (!['tabs', 'storage', 'alarms', 'contextMenus'].includes(p)) fail(`unexpected permission: ${p}`);
+    if (!['tabs', 'storage', 'alarms', 'contextMenus', 'sessions'].includes(p)) fail(`unexpected permission: ${p}`);
   }
   for (const icon of Object.values(manifest.icons || {})) {
     try {
@@ -61,17 +61,36 @@ try {
       fail(`icon file missing: ${icon}`);
     }
   }
+  const popupHtml = readFileSync(join(ROOT, 'popup.html'), 'utf8');
+  if (!/id="undo-close-tab"/.test(popupHtml) || !/id="redo-close-tab"/.test(popupHtml)) {
+    fail('popup must provide Undo and Redo controls');
+  }
+  if (/id="undo-close-tab"[^>]*class="[^"]*\bhidden\b/.test(popupHtml)) {
+    fail('Undo control must not be permanently hidden');
+  }
   console.log('ok   manifest validated');
 } catch (err) {
   fail(`manifest.json is not valid JSON: ${err.message}`);
 }
 
-/* --- forbidden API guard: the extension must never close tabs --- */
-for (const file of ['service-worker.js', 'popup.js', 'options.js']) {
+/* --- closing is allowed only as an explicit duplicate-list user action --- */
+for (const file of ['popup.js', 'options.js']) {
   const src = readFileSync(join(ROOT, file), 'utf8');
-  if (/tabs\.remove/.test(src)) fail(`${file} references tabs.remove (tabs must never be closed)`);
+  if (/tabs\.remove/.test(src)) fail(`${file} must delegate explicit closes to the service worker`);
 }
-console.log('ok   no tabs.remove usage');
+const workerSource = readFileSync(join(ROOT, 'service-worker.js'), 'utf8');
+const removeCalls = workerSource.match(/chrome\.tabs\.remove\s*\(/g) || [];
+if (
+  removeCalls.length !== 2 ||
+  !/async function closeTabAndRecord[\s\S]*?chrome\.tabs\.remove\(tabId\)/.test(workerSource) ||
+  !/case 'closeTab':[\s\S]*?closeTabAndRecord\(tabId\)/.test(workerSource) ||
+  !/case 'closeDuplicateTabs':[\s\S]*?closeTabAndRecord\(duplicate\.id, group\.url\)/.test(workerSource) ||
+  !/case 'keepDuplicateTab':[\s\S]*?closeTabAndRecord\(tab\.id, group\.url\)/.test(workerSource) ||
+  !/case 'redoCloseTab':[\s\S]*?chrome\.tabs\.remove\(tab\.id\)/.test(workerSource)
+) {
+  fail('tabs.remove must only be used by explicit close, duplicate cleanup, and redo actions');
+}
+console.log('ok   tab closing is limited to explicit close, duplicate cleanup, and redo actions');
 
 if (failures > 0) {
   console.error(`\n${failures} check(s) failed`);

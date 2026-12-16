@@ -214,7 +214,8 @@
             <li>
               Permissions used: <code>tabs</code> (inspect tab state and discard tabs),
               <code>storage</code> (settings), <code>alarms</code> (scheduled sweeps), and
-              <code>contextMenus</code> (add unload, timed protection, site-cleanup, and duplicate navigation actions to a tab’s right-click menu).
+              <code>contextMenus</code> (tab right-click actions), and <code>sessions</code>
+              (restore tabs closed from the duplicate list).
               No website access permissions are requested.
             </li>
             <li>
@@ -235,8 +236,9 @@
       </main>
 
       <footer class="muted small page-footer">
-        TabUnloader never closes tabs. It only discards pages with Chrome's supported API, and
-        tabs reload when you activate them again.
+        Automatic cleanup only discards tabs; it does not close them. You can explicitly close
+        an individual tab, keep a chosen tab while closing its duplicates, or close all
+        duplicates while keeping the original in the duplicate-tabs popup.
       </footer>
     </div>
 

@@ -17,7 +17,7 @@ feature from my existing project **TabUnloader**, which lives on this machine at
 | `D:\chromeExtension\tabUnloader\manifest.json` | MV3 manifest. Permissions: `tabs`, `storage`, `alarms`. No host permissions needed. |
 | `D:\chromeExtension\tabUnloader\tools\simulate.mjs` | Simulation harness: loads the REAL service worker against a mock `chrome.*` API with a controllable clock; 11 scenarios / 44 assertions. **Copy this testing pattern.** |
 | `D:\chromeExtension\tabUnloader\tools\selftest.mjs` | 52 unit tests for settings normalization, pattern matching, tab classification. |
-| `D:\chromeExtension\tabUnloader\tools\check.mjs` | ESM syntax check on every JS file + manifest validation + a guard forbidding `tabs.remove`. |
+| `D:\chromeExtension\tabUnloader\tools\check.mjs` | ESM syntax check on every JS file + manifest validation + a guard limiting `tabs.remove` to the explicit close action. |
 | `D:\chromeExtension\tabUnloader\README.md` | Full behavior spec, known Chrome limitations, manual acceptance-test guide. |
 
 ## Feature spec (behavior to replicate)
@@ -91,6 +91,6 @@ feature from my existing project **TabUnloader**, which lives on this machine at
 - Unit tests for settings normalization and exclusion pattern matching.
 - `npm run check && npm run selftest && npm run simulate` (or the project's equivalent)
   all exit 0; preserve exit status when piping.
-- No `tabs.remove` anywhere; no long-lived timers or polling — event-driven + alarms only.
+- `tabs.remove` is allowed only for the explicit duplicate-list close action; automated cleanup uses discard only. No long-lived timers or polling — event-driven + alarms only.
 
 Start by reading the reference files above, then integrate into this project.

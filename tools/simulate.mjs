@@ -34,6 +34,8 @@ function makeChrome() {
   const localData = {};
   const sessionData = {};
   const alarms = {};
+  const recentSessions = [];
+  let nextTabId = 1000;
   const contextMenuItems = new Map();
   const tabMap = new Map();
   const badge = { text: '', tabs: new Map() };
@@ -75,6 +77,23 @@ function makeChrome() {
       onInstalled: evt('onInstalled'),
       onMessage: evt('onMessage'),
       async openOptionsPage() {}
+    },
+    sessions: {
+      async getRecentlyClosed({ maxResults } = {}) {
+        return structuredClone(recentSessions.slice(0, maxResults || recentSessions.length));
+      },
+      async restore(sessionId) {
+        const index = recentSessions.findIndex((session) => session.sessionId === sessionId);
+        if (index < 0) throw new Error('No recently closed session found.');
+        const [session] = recentSessions.splice(index, 1);
+        const restored = await chrome.tabs.create({
+          ...session.tab,
+          id: undefined,
+          active: true,
+          discarded: false
+        });
+        return { lastModified: Date.now(), tab: restored };
+      }
     },
     contextMenus: {
       removeAll(callback) {
@@ -122,6 +141,43 @@ function makeChrome() {
         }
         return { ...t };
       },
+      async create(properties = {}) {
+        const tab = __test.addTab({
+          ...properties,
+          id: nextTabId++,
+          url: properties.url || 'chrome://newtab/',
+          active: properties.active !== false
+        });
+        if (tab.active) {
+          for (const other of tabMap.values()) {
+            if (other.windowId === tab.windowId) other.active = other.id === tab.id;
+          }
+          fire('onActivated', { tabId: tab.id, windowId: tab.windowId });
+        }
+        fire('onCreated', tab);
+        return { ...tab };
+      },
+      async remove(id) {
+        const tab = tabMap.get(id);
+        if (!tab) throw new Error(`No tab with id: ${id}.`);
+        recentSessions.unshift({
+          sessionId: `closed-${id}-${Date.now()}`,
+          lastModified: Date.now(),
+          tab: { ...tab }
+        });
+        tabMap.delete(id);
+        badge.tabs.delete(id);
+        fire('onRemoved', id, { windowId: tab.windowId, isWindowClosing: false });
+        if (tab.active) {
+          const next = [...tabMap.values()].find((item) => item.windowId === tab.windowId);
+          if (next) {
+            for (const item of tabMap.values()) {
+              if (item.windowId === tab.windowId) item.active = item.id === next.id;
+            }
+            fire('onActivated', { tabId: next.id, windowId: next.windowId });
+          }
+        }
+      },
       async discard(id) {
         const t = tabMap.get(id);
         // Mirrors Chrome: does nothing (resolves undefined) for active or
@@ -163,7 +219,7 @@ function makeChrome() {
         windowId: props.windowId ?? 1,
         index: props.index ?? tabMap.size,
         url: props.url ?? `https://site${props.id}.test/`,
-        title: `Tab ${props.id}`,
+        title: props.title || `Tab ${props.id}`,
         active: Boolean(props.active),
         discarded: Boolean(props.discarded),
         pinned: Boolean(props.pinned),
@@ -560,18 +616,103 @@ duplicateSnapshot = await t8.message({ type: 'snapshot' });
 assert('S15: navigating an existing tab into a duplicate URL is detected',
   duplicateSnapshot?.duplicateGroups?.[0]?.duplicates.some((tab) => tab.id === 3));
 
+const closeDuplicate = await t8.message({ type: 'closeTab', tabId: 3 });
+await settle(60);
+assert('S15: explicit close action closes only the requested tab',
+  closeDuplicate?.ok && !t8.tab(3) && t8.tab(2) && t8.tab(4));
+const closeNextDuplicate = await t8.message({ type: 'closeTab', tabId: 4 });
+await settle(60);
+duplicateSnapshot = await t8.message({ type: 'snapshot' });
+assert('S15: multiple explicit closes are pushed onto the undo stack',
+  closeNextDuplicate?.ok && duplicateSnapshot?.closedTabUndo?.length === 2 &&
+  duplicateSnapshot.closedTabUndo[0].url === 'https://same.test/page#bottom');
+const undoNewest = await t8.message({ type: 'undoCloseTab' });
+await settle(60);
+let activeAfterUndo = (await m8.chrome.tabs.query({ active: true })).find((tab) => tab.active);
+duplicateSnapshot = await t8.message({ type: 'snapshot' });
+assert('S15: undo restores the newest closed tab without switching to it',
+  undoNewest?.ok && t8.all().some((tab) => tab.url === 'https://same.test/page#bottom') &&
+  activeAfterUndo?.id === 1 && duplicateSnapshot?.closedTabUndo?.length === 1);
+const undoPrevious = await t8.message({ type: 'undoCloseTab' });
+await settle(60);
+activeAfterUndo = (await m8.chrome.tabs.query({ active: true })).find((tab) => tab.active);
+duplicateSnapshot = await t8.message({ type: 'snapshot' });
+assert('S15: repeated undo restores the previous close in stack order',
+  undoPrevious?.ok && t8.all().some((tab) => tab.url === 'https://same.test/page#new-location') &&
+  activeAfterUndo?.id === 1 && duplicateSnapshot?.closedTabUndo?.length === 0 &&
+  duplicateSnapshot?.closedTabRedo?.length === 2);
+const redoNewest = await t8.message({ type: 'redoCloseTab' });
+const redoPrevious = await t8.message({ type: 'redoCloseTab' });
+await settle(60);
+duplicateSnapshot = await t8.message({ type: 'snapshot' });
+assert('S15: repeated redo recloses tabs in reverse undo order',
+  redoNewest?.ok && redoPrevious?.ok &&
+  !t8.all().some((tab) => [3, 4].includes(tab.id)) &&
+  duplicateSnapshot?.closedTabUndo?.length === 2 &&
+  duplicateSnapshot?.closedTabRedo?.length === 0);
+
+for (const tab of [
+  { id: 5, url: 'https://bulk.test/page#top' },
+  { id: 6, url: 'https://bulk.test/page#middle' },
+  { id: 7, url: 'https://bulk.test/page#bottom' }
+]) t8.addTab(tab);
+const closeDuplicateGroup = await t8.message({ type: 'closeDuplicateTabs', originalTabId: 5 });
+duplicateSnapshot = await t8.message({ type: 'snapshot' });
+assert('S15: close-all preserves the original and closes every duplicate',
+  closeDuplicateGroup?.ok && closeDuplicateGroup.complete &&
+  t8.tab(5) && !t8.tab(6) && !t8.tab(7) &&
+  duplicateSnapshot?.closedTabUndo?.length === 4);
+const undoBulkNewest = await t8.message({ type: 'undoCloseTab' });
+const undoBulkPrevious = await t8.message({ type: 'undoCloseTab' });
+await settle(60);
+assert('S15: close-all duplicates can be restored individually with Undo',
+  undoBulkNewest?.ok && undoBulkPrevious?.ok &&
+  t8.all().some((tab) => tab.url === 'https://bulk.test/page#middle') &&
+  t8.all().some((tab) => tab.url === 'https://bulk.test/page#bottom') &&
+  t8.tab(5));
+
+const keptBulkTab = t8.all().find((tab) => tab.url === 'https://bulk.test/page#middle');
+t8.setActive(5);
+const keepSelectedDuplicate = await t8.message({
+  type: 'keepDuplicateTab',
+  tabId: keptBulkTab.id
+});
+duplicateSnapshot = await t8.message({ type: 'snapshot' });
+assert('S15: keep-this-tab can preserve a chosen duplicate and activate it',
+  keepSelectedDuplicate?.ok && keepSelectedDuplicate.complete &&
+  t8.tab(keptBulkTab.id)?.active &&
+  !t8.all().some((tab) => [5, 7].includes(tab.id)) &&
+  duplicateSnapshot?.closedTabUndo?.length === 4);
+
+for (const tab of [
+  { id: 8, url: 'https://keep-original.test/page#top' },
+  { id: 9, url: 'https://keep-original.test/page#bottom' }
+]) t8.addTab(tab);
+const keepOriginalTab = await t8.message({ type: 'keepDuplicateTab', tabId: 8 });
+assert('S15: keep-this-tab also supports explicitly keeping the original',
+  keepOriginalTab?.ok && keepOriginalTab.complete && t8.tab(8) && !t8.tab(9));
+
 t8.removeTab(1);
 t8.fire('onRemoved', 1, { windowId: 1, isWindowClosing: false });
 await settle(250);
 assert('S15: closing an original promotes the next tab and clears its DUP badge',
   t8.getTabBadgeText(2) !== 'DUP');
 
-for (const tabId of [2, 3, 4]) {
+for (const tabId of [2, 4]) {
   t8.removeTab(tabId);
   t8.fire('onRemoved', tabId, { windowId: 1, isWindowClosing: false });
 }
 await settle(250);
 assert('S15: closing duplicates clears the remaining DUP badges', t8.getTabBadgeText(3) !== 'DUP');
+for (const tab of t8.all().filter((item) => item.url.startsWith('https://bulk.test/'))) {
+  t8.removeTab(tab.id);
+  t8.fire('onRemoved', tab.id, { windowId: 1, isWindowClosing: false });
+}
+for (const tab of t8.all().filter((item) => item.url.startsWith('https://keep-original.test/'))) {
+  t8.removeTab(tab.id);
+  t8.fire('onRemoved', tab.id, { windowId: 1, isWindowClosing: false });
+}
+await settle(250);
 
 /* =================================================================== *
  * Tab-strip context menu: unload any tab without opening the popup

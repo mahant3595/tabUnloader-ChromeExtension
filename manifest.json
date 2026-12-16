@@ -2,9 +2,9 @@
   "manifest_version": 3,
   "name": "TabUnloader — Smart Tab & Memory Manager",
   "version": "1.0.0",
-  "description": "Keeps every tab open but loads a page only when you open it. Unloads inactive tabs after a configurable timeout to reduce Chrome's memory usage. Never closes tabs.",
+  "description": "Unloads inactive tabs after a configurable timeout to reduce Chrome's memory usage, with duplicate-tab cleanup and explicit tab management.",
   "minimum_chrome_version": "123",
-  "permissions": ["tabs", "storage", "alarms", "contextMenus"],
+  "permissions": ["tabs", "storage", "alarms", "contextMenus", "sessions"],
   "background": {
     "service_worker": "service-worker.js",
     "type": "module"

@@ -4,9 +4,10 @@ A Chrome extension (Manifest V3) that reduces Chrome's memory usage by **keeping
 open but loading a page only when you open it**, and by automatically unloading tabs after a
 configurable period of inactivity.
 
-**Core promise:** tabs are never closed. TabUnloader only *discards* pages with Chrome's
-supported API (`chrome.tabs.discard`). A discarded tab stays visible in the tab strip with its
-original URL; its page reloads the moment you activate it again.
+**Core promise:** automatic and bulk cleanup only *discards* pages with Chrome's supported
+API (`chrome.tabs.discard`); it never closes tabs. A discarded tab stays visible in the tab
+strip with its original URL and reloads when activated. The duplicate-tabs list also offers
+an explicit close button when you choose to remove a specific tab.
 
 > ⚠️ Discarding frees memory but throws away the page's in-memory state: unsaved form input,
 > in-progress uploads, or running web-app sessions may be lost when the page reloads.
@@ -127,8 +128,9 @@ whenever inactive tabs exist and reports exactly how many tabs were skipped and 
 Requires Chrome 123+ for tab-strip context-menu support; the manifest declares
 `minimum_chrome_version: 123`. Chrome 123+ also provides `chrome.storage.session`.
 
-The extension requests `tabs`, `storage`, `alarms`, and `contextMenus`. The context-menu
-permission adds the **Unload this tab** item to a tab's right-click menu; no website access
+The extension requests `tabs`, `storage`, `alarms`, `contextMenus`, and `sessions`.
+The context-menu permission adds actions to a tab's right-click menu; the sessions
+permission lets **Undo** restore tabs closed from the duplicate list. No website access
 is requested.
 
 ---
@@ -150,7 +152,12 @@ is requested.
 - **Duplicate tabs** — tabs with the same URL are grouped in the popup; URL fragments
   (`#...`) are ignored, but query strings must match. A duplicate receives a red `DUP`
   badge on the TabUnloader toolbar icon. Right-click a duplicate in the popup to jump to
-  its original or unload that specific tab.
+  its original or unload that specific tab. Click a listed tab or its eye icon to switch to
+  it; use the star action to keep any tab and close the rest, the bin to close one tab, or
+  **Close all** to keep the original and close the group's duplicates. **Undo** and **Redo** work as a
+  last-closed-first stack (up to 25 tabs). Undo restores tabs in the background without
+  switching away from your current tab; Chrome's saved session is used when available,
+  otherwise TabUnloader reopens the saved URL.
 - **Tab-strip menu** — right-click any tab and choose **Unload this tab** to discard it
   without opening the popup, or **Toggle tab protection** to protect/unprotect it for the
   current session. **Protect this tab for 15 minutes** and **Protect this tab for 1 hour**
@@ -364,6 +371,20 @@ Manual acceptance tests in Chrome (load the extension unpacked first):
 4. Eligible inactive same-host tabs unload; the clicked tab, active tabs, protected/audio
    tabs, subdomain tab, and other-site tab remain open and loaded.
 
+### Test 11 — Undo and redo duplicate-list closes
+
+1. Open a duplicate group and use bin icons to close two listed tabs.
+2. The popup shows **Undo (2)**; click Undo twice to restore each tab newest-first.
+3. Confirm each restored tab stays in the background and your current tab remains selected.
+4. Click Redo twice: the restored tabs close again in reverse undo order.
+
+### Test 12 — Choose which duplicate to keep
+
+1. Open a duplicate group and use the star action on a duplicate row.
+2. Confirm that chosen tab remains open and the original and other duplicates close.
+3. Use the star action on the original in another group and confirm it is kept.
+4. Confirm the closed tabs can be restored with Undo.
+
 ### Squeezing out maximum savings
 
 The popup's **Still loaded** panel explains, per tab, exactly why it is still holding
@@ -428,7 +449,7 @@ footprint is one idle `tabs.query` per 30 s plus event handlers.
    ```
 
 4. Upload at <https://chrome.google.com/webstore/devconsole>. The store listing must disclose
-   the `tabs`, `storage`, `alarms`, and `contextMenus` permissions (all justified in the Privacy section of
+   the `tabs`, `storage`, `alarms`, `contextMenus`, and `sessions` permissions (all justified in the Privacy section of
    the options page).
 
 ---
@@ -437,7 +458,7 @@ footprint is one idle `tabs.query` per 30 s plus event handlers.
 
 ```
 tabUnloader/
-├── manifest.json          # MV3 config (permissions: tabs, storage, alarms, contextMenus)
+├── manifest.json          # MV3 config (permissions: tabs, storage, alarms, contextMenus, sessions)
 ├── service-worker.js      # background logic (module service worker)
 ├── common.js              # shared settings + classification logic (also unit-tested)
 ├── popup.html / .css / .js
@@ -464,5 +485,6 @@ runtime dependencies.
   transmitted anywhere.
 - No analytics, tracking, or advertisements. No third-party dependencies.
 - Permissions: `tabs` (read tab state and discard pages), `storage` (settings +
-  per-session state), `alarms` (scheduled sweeps). No host permissions, no content scripts.
+  per-session state), `alarms` (scheduled sweeps), `sessions` (undo a closed tab). No host
+  permissions, no content scripts.
 - Runtime state in `chrome.storage.session` is cleared automatically when Chrome exits.

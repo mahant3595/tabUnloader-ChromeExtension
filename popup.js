@@ -18,6 +18,7 @@ import {
 } from './common.js';
 
 const $ = (id) => document.getElementById(id);
+const MAX_CLOSED_TAB_HISTORY = 25;
 
 let settings = normalizeSettings(null);
 let snapshot = null;
@@ -32,6 +33,43 @@ function feedback(message, kind = 'ok') {
   el.textContent = message || '';
   el.className = `feedback ${kind}`;
   if (message) setTimeout(() => { el.textContent = ''; }, 7000);
+}
+
+function makeDuplicateActionButton(action, label, pathData) {
+  const button = document.createElement('button');
+  button.type = 'button';
+  button.className = 'duplicate-action';
+  button.dataset.action = action;
+  button.setAttribute('aria-label', label);
+  button.title = label;
+
+  const icon = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+  icon.setAttribute('viewBox', '0 0 24 24');
+  icon.setAttribute('width', '16');
+  icon.setAttribute('height', '16');
+  icon.setAttribute('aria-hidden', 'true');
+  icon.innerHTML = pathData;
+  button.appendChild(icon);
+  return button;
+}
+
+function makeDuplicateOpenButton(tab, role) {
+  const button = document.createElement('button');
+  button.type = 'button';
+  button.className = 'duplicate-open';
+  button.dataset.action = 'activateTab';
+  button.setAttribute('aria-label', `Open ${role} tab: ${tab.title || tab.url}`);
+  button.title = `Open ${tab.title || tab.url}`;
+
+  const label = document.createElement('span');
+  label.className = 'duplicate-label';
+  label.textContent = role === 'original' ? 'Original' : 'Duplicate';
+  const info = document.createElement('span');
+  info.className = 'duplicate-info';
+  info.textContent = tab.title || tab.url;
+  info.title = tab.url;
+  button.append(label, info);
+  return button;
 }
 
 async function send(message) {
@@ -153,33 +191,71 @@ function render() {
   $('duplicate-count').textContent = String(
     duplicateGroups.reduce((count, group) => count + group.duplicates.length, 0)
   );
+  const undoStack = Array.isArray(snapshot?.closedTabUndo) ? snapshot.closedTabUndo : [];
+  const redoStack = Array.isArray(snapshot?.closedTabRedo) ? snapshot.closedTabRedo : [];
+  const nextUndo = undoStack[0];
+  const nextRedo = redoStack[0];
+  $('undo-closed-row').classList.toggle('hidden', !nextUndo && !nextRedo);
+  $('undo-close-tab').textContent = `Undo${undoStack.length ? ` (${undoStack.length})` : ''}`;
+  $('undo-close-tab').disabled = !nextUndo;
+  $('redo-close-tab').textContent = `Redo${redoStack.length ? ` (${redoStack.length})` : ''}`;
+  $('redo-close-tab').disabled = !nextRedo;
+  $('last-closed-title').textContent = nextUndo || nextRedo
+    ? `Next: ${(nextUndo || nextRedo).title || (nextUndo || nextRedo).url}`
+    : '';
+  $('last-closed-title').title = (nextUndo || nextRedo)?.url || '';
   $('duplicate-empty').classList.toggle('hidden', duplicateGroups.length > 0);
   for (const group of duplicateGroups) {
-    const original = document.createElement('li');
-    original.className = 'duplicate-row original-row';
-    const originalLabel = document.createElement('span');
-    originalLabel.className = 'duplicate-label';
-    originalLabel.textContent = 'Original';
-    const originalInfo = document.createElement('span');
-    originalInfo.className = 'duplicate-info';
-    originalInfo.textContent = group.original.title || group.original.url;
-    originalInfo.title = group.original.url;
-    original.append(originalLabel, originalInfo);
-    duplicateList.appendChild(original);
+    const groupHeader = document.createElement('li');
+    groupHeader.className = 'duplicate-group-header';
+    const groupLabel = document.createElement('span');
+    groupLabel.className = 'muted small';
+    groupLabel.textContent = `${group.duplicates.length} duplicate tab${group.duplicates.length === 1 ? '' : 's'}`;
+    const closeGroupButton = document.createElement('button');
+    closeGroupButton.type = 'button';
+    closeGroupButton.className = 'btn compact duplicate-group-close';
+    closeGroupButton.dataset.action = 'closeDuplicateTabs';
+    closeGroupButton.dataset.originalTabId = String(group.original.id);
+    closeGroupButton.textContent = `Close all (${group.duplicates.length})`;
+    closeGroupButton.disabled = group.duplicates.length > MAX_CLOSED_TAB_HISTORY;
+    if (closeGroupButton.disabled) {
+      closeGroupButton.title = `Close at most ${MAX_CLOSED_TAB_HISTORY} duplicates at once to keep the action undoable.`;
+    }
+    groupHeader.append(groupLabel, closeGroupButton);
+    duplicateList.appendChild(groupHeader);
 
-    for (const tab of group.duplicates) {
+    const tabs = [
+      { ...group.original, role: 'original' },
+      ...group.duplicates.map((tab) => ({ ...tab, role: 'duplicate' }))
+    ];
+    for (const tab of tabs) {
       const row = document.createElement('li');
-      row.className = 'duplicate-row duplicate-tab-row';
-      row.dataset.role = 'duplicate';
+      row.className = `duplicate-row duplicate-tab-row ${tab.role}-row`;
+      row.dataset.role = tab.role;
       row.dataset.tabId = String(tab.id);
-      const label = document.createElement('span');
-      label.className = 'duplicate-label';
-      label.textContent = 'Duplicate';
-      const info = document.createElement('span');
-      info.className = 'duplicate-info';
-      info.textContent = tab.title || tab.url;
-      info.title = tab.url;
-      row.append(label, info);
+      const openButton = makeDuplicateOpenButton(tab, tab.role);
+      const viewButton = makeDuplicateActionButton(
+        'activateTab',
+        `View ${tab.role} tab: ${tab.title || tab.url}`,
+        '<path d="M2 12s3.6-7 10-7 10 7 10 7-3.6 7-10 7S2 12 2 12Z" fill="none" stroke="currentColor" stroke-width="2"/><circle cx="12" cy="12" r="3" fill="none" stroke="currentColor" stroke-width="2"/>'
+      );
+      const keepButton = makeDuplicateActionButton(
+        'keepDuplicateTab',
+        `Keep this tab and close the other ${group.duplicates.length} duplicate tab(s)`,
+        '<path d="m12 3 2.8 5.7 6.2.9-4.5 4.4 1.1 6.2L12 17.3l-5.6 2.9 1.1-6.2L3 9.6l6.2-.9L12 3Z" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"/>'
+      );
+      keepButton.classList.add('duplicate-keep');
+      keepButton.disabled = group.duplicates.length > MAX_CLOSED_TAB_HISTORY;
+      if (keepButton.disabled) {
+        keepButton.title = `Close at most ${MAX_CLOSED_TAB_HISTORY} duplicates at once to keep the action undoable.`;
+      }
+      const closeButton = makeDuplicateActionButton(
+        'closeTab',
+        `Close ${tab.role} tab: ${tab.title || tab.url}`,
+        '<path d="M4 7h16M10 11v6m4-6v6M6 7l1 14h10l1-14M9 7V4h6v3" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>'
+      );
+      closeButton.classList.add('duplicate-close');
+      row.append(openButton, keepButton, viewButton, closeButton);
       duplicateList.appendChild(row);
     }
   }
@@ -410,7 +486,7 @@ $('keep-loaded').addEventListener('click', async () => {
 $('open-options').addEventListener('click', () => void chrome.runtime.openOptionsPage());
 
 $('duplicate-list').addEventListener('contextmenu', (event) => {
-  const row = event.target.closest('.duplicate-tab-row');
+  const row = event.target.closest('.duplicate-tab-row[data-role="duplicate"]');
   if (!row) return;
   event.preventDefault();
   const menu = $('duplicate-context-menu');
@@ -420,6 +496,59 @@ $('duplicate-list').addEventListener('contextmenu', (event) => {
   menu.style.left = `${Math.max(4, Math.min(event.clientX, window.innerWidth - bounds.width - 4))}px`;
   menu.style.top = `${Math.max(4, Math.min(event.clientY, window.innerHeight - bounds.height - 4))}px`;
 });
+
+$('duplicate-list').addEventListener('click', async (event) => {
+  const button = event.target.closest('button[data-action]');
+  if (button?.dataset.action === 'closeDuplicateTabs') {
+    const originalTabId = Number(button.dataset.originalTabId);
+    if (!Number.isInteger(originalTabId)) return;
+    button.disabled = true;
+    const result = await send({ type: 'closeDuplicateTabs', originalTabId });
+    feedback(
+      result?.message || (result?.ok ? 'Duplicates closed.' : 'Could not close the duplicates.'),
+      result?.ok && result?.complete !== false ? 'ok' : 'err'
+    );
+    await refresh();
+    return;
+  }
+
+  const row = event.target.closest('.duplicate-tab-row');
+  if (!row) return;
+  const action = button?.dataset.action || 'activateTab';
+  const tabId = Number(row.dataset.tabId);
+  if (!Number.isInteger(tabId)) return;
+  const result = await send({ type: action, tabId });
+  if (!result?.ok) {
+    feedback(result?.message || `Could not ${action === 'closeTab' ? 'close' : 'open'} tab.`, 'err');
+    return;
+  }
+  if (action === 'closeTab' || action === 'keepDuplicateTab') {
+    feedback(
+      result.message || (action === 'closeTab' ? 'Tab closed.' : 'Duplicate tabs cleaned up.'),
+      result.complete === false ? 'err' : 'ok'
+    );
+    await refresh();
+  }
+});
+
+$('undo-close-tab').addEventListener('click', async () => {
+  await runCloseHistoryAction('undoCloseTab');
+});
+
+$('redo-close-tab').addEventListener('click', async () => {
+  await runCloseHistoryAction('redoCloseTab');
+});
+
+async function runCloseHistoryAction(type) {
+  $('undo-close-tab').disabled = true;
+  $('redo-close-tab').disabled = true;
+  const result = await send({ type });
+  feedback(
+    result?.message || (result?.ok ? 'Done.' : 'Could not update tab history.'),
+    result?.ok ? 'ok' : 'err'
+  );
+  await refresh();
+}
 
 $('duplicate-context-menu').addEventListener('click', async (event) => {
   const button = event.target.closest('button[data-action]');

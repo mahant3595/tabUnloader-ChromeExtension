@@ -10,7 +10,8 @@
  *  - Event-driven state, persisted in chrome.storage.session so it survives
  *    service-worker suspension; chrome.storage.local holds user settings.
  *
- * The only unloading mechanism is chrome.tabs.discard(). Tabs are never closed.
+ * Unloading uses chrome.tabs.discard(); tabs are closed only by an explicit
+ * user-requested close action in the duplicate-tabs popup.
  */
 
 import {
@@ -33,6 +34,7 @@ import {
 
 const RUNTIME_KEY = 'tuRuntime';
 const SWEEP_ALARM = 'tabunloader-sweep';
+const MAX_CLOSED_TAB_HISTORY = 25;
 const TAB_UNLOAD_MENU_ID = 'tabunloader-unload-tab';
 const TAB_PROTECTION_MENU_ID = 'tabunloader-toggle-protection';
 const TAB_PROTECT_15_MIN_MENU_ID = 'tabunloader-protect-15-minutes';
@@ -78,6 +80,8 @@ function freshRuntime() {
     loaded: new Set(), // tabs observed loading/complete this session
     protectedIds: new Set(), // user-protected tabs (session scope)
     protectionExpiry: new Map(), // timed protection: tabId -> expiration timestamp
+    closedTabUndo: [], // explicitly closed tabs, newest first
+    closedTabRedo: [], // tabs restored by Undo, newest first
     inactiveSince: new Map(), // tabId -> ms timestamp when it became inactive
     attempts: new Map(), // tabId -> failed discard attempts since last activation
     lastAttemptAt: new Map(), // tabId -> ms timestamp (memory only, anti-thrash)
@@ -98,6 +102,8 @@ function serializeRuntime(rt) {
     loaded: [...rt.loaded],
     protectedIds: [...rt.protectedIds],
     protectionExpiry: Object.fromEntries(rt.protectionExpiry),
+    closedTabUndo: rt.closedTabUndo.map((tab) => ({ ...tab })),
+    closedTabRedo: rt.closedTabRedo.map((tab) => ({ ...tab })),
     inactiveSince: Object.fromEntries(rt.inactiveSince),
     attempts: Object.fromEntries(rt.attempts),
     lastActiveByWindow: Object.fromEntries(rt.lastActiveByWindow),
@@ -125,6 +131,29 @@ function deserializeRuntime(raw) {
   rt.protectionExpiry = new Map(
     entries(raw.protectionExpiry).map(([k, v]) => [Number(k), Number(v) || 0])
   );
+  const normalizeClosedStack = (value) => (Array.isArray(value) ? value : [])
+    .filter((tab) => tab && typeof tab.url === 'string' && tab.url)
+    .slice(0, MAX_CLOSED_TAB_HISTORY)
+    .map((tab) => ({
+      url: tab.url,
+      title: typeof tab.title === 'string' ? tab.title : '',
+      windowId: Number.isInteger(tab.windowId) ? tab.windowId : undefined,
+      index: Number.isInteger(tab.index) ? tab.index : undefined,
+      sessionId: typeof tab.sessionId === 'string' ? tab.sessionId : null,
+      tabId: Number.isInteger(tab.tabId) ? tab.tabId : null
+    }));
+  rt.closedTabUndo = normalizeClosedStack(raw.closedTabUndo);
+  rt.closedTabRedo = normalizeClosedStack(raw.closedTabRedo);
+  if (rt.closedTabUndo.length === 0 && raw.lastClosedTab?.url) {
+    rt.closedTabUndo.push({
+      url: raw.lastClosedTab.url,
+      title: typeof raw.lastClosedTab.title === 'string' ? raw.lastClosedTab.title : '',
+      windowId: Number.isInteger(raw.lastClosedTab.windowId) ? raw.lastClosedTab.windowId : undefined,
+      index: Number.isInteger(raw.lastClosedTab.index) ? raw.lastClosedTab.index : undefined,
+      sessionId: typeof raw.lastClosedTab.sessionId === 'string' ? raw.lastClosedTab.sessionId : null,
+      tabId: null
+    });
+  }
   rt.inactiveSince = new Map(entries(raw.inactiveSince).map(([k, v]) => [Number(k), Number(v) || 0]));
   rt.attempts = new Map(entries(raw.attempts).map(([k, v]) => [Number(k), Number(v) || 0]));
   rt.lastActiveByWindow = new Map(
@@ -617,6 +646,87 @@ function buildLoadedBreakdown(tabs) {
   return out;
 }
 
+async function findRecentClosedSession(tab, previousSessionIds) {
+  try {
+    const recentlyClosed = await chrome.sessions.getRecentlyClosed({ maxResults: 25 });
+    const match = recentlyClosed.find((session) => {
+      if (!session.sessionId || previousSessionIds.has(session.sessionId)) return false;
+      const closedTabs = session.tab ? [session.tab] : session.window?.tabs || [];
+      return closedTabs.some((closedTab) =>
+        closedTab.url === tab.url && (!tab.title || closedTab.title === tab.title)
+      );
+    });
+    return match?.sessionId || null;
+  } catch (err) {
+    console.warn('TabUnloader could not find a restore session for the closed tab', err);
+    return null;
+  }
+}
+
+async function closeTabAndRecord(tabId, expectedDuplicateUrl = null) {
+  const tab = await chrome.tabs.get(tabId).catch(() => null);
+  if (!tab) return { ok: false, message: 'Tab no longer exists.' };
+  if (expectedDuplicateUrl && duplicateUrlKey(tab.url) !== expectedDuplicateUrl) {
+    return { ok: false, message: 'The tab changed since the duplicate list was loaded.' };
+  }
+
+  const previousSessionIds = await chrome.sessions.getRecentlyClosed({ maxResults: MAX_CLOSED_TAB_HISTORY })
+    .then((sessions) => new Set(sessions.map((session) => session.sessionId).filter(Boolean)))
+    .catch((err) => {
+      console.warn('TabUnloader could not inspect recently closed tabs before closing', err);
+      return new Set();
+    });
+  const closedEntry = {
+    url: tab.url || '',
+    title: tab.title || '',
+    ...(Number.isInteger(tab.windowId) ? { windowId: tab.windowId } : {}),
+    ...(Number.isInteger(tab.index) ? { index: tab.index } : {}),
+    sessionId: null,
+    tabId: null
+  };
+  const previousUndoStack = rt.closedTabUndo;
+  const previousRedoStack = rt.closedTabRedo;
+  rt.closedTabUndo = [closedEntry, ...previousUndoStack].slice(0, MAX_CLOSED_TAB_HISTORY);
+  rt.closedTabRedo = [];
+  await flush();
+  try {
+    await chrome.tabs.remove(tabId);
+  } catch (err) {
+    rt.closedTabUndo = previousUndoStack;
+    rt.closedTabRedo = previousRedoStack;
+    await flush();
+    return { ok: false, message: String(err?.message || err) };
+  }
+  closedEntry.sessionId = await findRecentClosedSession(tab, previousSessionIds);
+  await flush();
+  return {
+    ok: true,
+    message: 'Tab closed. You can undo this from the popup.',
+    lastClosedTab: { title: tab.title || tab.url, url: tab.url }
+  };
+}
+
+function duplicateUrlKey(rawUrl) {
+  try {
+    const url = new URL(rawUrl);
+    url.hash = '';
+    return url.href;
+  } catch {
+    return null;
+  }
+}
+
+async function restorePreviouslyActiveTab(tab) {
+  if (!Number.isInteger(tab?.id)) return;
+  try {
+    await chrome.tabs.get(tab.id);
+    await chrome.windows.update(tab.windowId, { focused: true });
+    await chrome.tabs.update(tab.id, { active: true });
+  } catch (err) {
+    console.warn('TabUnloader could not return focus to the previously active tab', err);
+  }
+}
+
 async function handleMessage(msg) {
   await ensureReady();
   if (expireTimedProtections(Date.now())) {
@@ -636,6 +746,8 @@ async function handleMessage(msg) {
         stats: { ...rt.stats },
         protectedIds: [...rt.protectedIds],
         protectionExpiry: Object.fromEntries(rt.protectionExpiry),
+        closedTabUndo: rt.closedTabUndo.map(({ title, url }) => ({ title, url })),
+        closedTabRedo: rt.closedTabRedo.map(({ title, url }) => ({ title, url })),
         loadedIds: [...rt.loaded],
         counts: buildCounts(tabs),
         loadedTabs: buildLoadedBreakdown(tabs),
@@ -671,6 +783,204 @@ async function handleMessage(msg) {
       }
       await chrome.tabs.update(group.original.id, { active: true });
       return { ok: true, originalTabId: group.original.id };
+    }
+
+    case 'activateTab': {
+      const tabId = Number(msg.tabId);
+      if (!Number.isInteger(tabId)) return { ok: false, message: 'Invalid tab id.' };
+      const tab = await chrome.tabs.get(tabId).catch(() => null);
+      if (!tab) return { ok: false, message: 'Tab no longer exists.' };
+      await chrome.windows.update(tab.windowId, { focused: true });
+      await chrome.tabs.update(tabId, { active: true });
+      return { ok: true, tabId };
+    }
+
+    case 'closeTab': {
+      const tabId = Number(msg.tabId);
+      if (!Number.isInteger(tabId)) return { ok: false, message: 'Invalid tab id.' };
+      return closeTabAndRecord(tabId);
+    }
+
+    case 'closeDuplicateTabs': {
+      const originalTabId = Number(msg.originalTabId);
+      if (!Number.isInteger(originalTabId)) return { ok: false, message: 'Invalid original tab id.' };
+      const tabs = await chrome.tabs.query({});
+      const group = groupDuplicateTabs(tabs).find((item) => item.original.id === originalTabId);
+      if (!group) return { ok: false, message: 'This duplicate group is no longer open.' };
+      if (group.duplicates.length > MAX_CLOSED_TAB_HISTORY) {
+        return {
+          ok: false,
+          message: `This group has more than ${MAX_CLOSED_TAB_HISTORY} duplicates. Close a smaller batch to keep it undoable.`
+        };
+      }
+
+      const results = [];
+      for (const duplicate of group.duplicates) {
+        results.push(await closeTabAndRecord(duplicate.id, group.url));
+      }
+      const closedCount = results.filter((result) => result.ok).length;
+      const failedCount = results.length - closedCount;
+      if (closedCount === 0) {
+        return {
+          ok: false,
+          message: results[0]?.message || 'No duplicate tabs could be closed.'
+        };
+      }
+      return {
+        ok: true,
+        complete: failedCount === 0,
+        closedCount,
+        message: failedCount === 0
+          ? `Closed ${closedCount} duplicate tab(s). Undo will restore them in reverse order.`
+          : `Closed ${closedCount} duplicate tab(s); ${failedCount} could not be closed.`
+      };
+    }
+
+    case 'keepDuplicateTab': {
+      const keepTabId = Number(msg.tabId);
+      if (!Number.isInteger(keepTabId)) return { ok: false, message: 'Invalid tab id.' };
+      const tabs = await chrome.tabs.query({});
+      const group = groupDuplicateTabs(tabs).find((item) =>
+        item.original.id === keepTabId ||
+        item.duplicates.some((tab) => tab.id === keepTabId)
+      );
+      if (!group) return { ok: false, message: 'This duplicate group is no longer open.' };
+      if (group.duplicates.length > MAX_CLOSED_TAB_HISTORY) {
+        return {
+          ok: false,
+          message: `This group has more than ${MAX_CLOSED_TAB_HISTORY} duplicates. Close a smaller batch to keep it undoable.`
+        };
+      }
+
+      const groupTabs = [group.original, ...group.duplicates];
+      const keepTab = groupTabs.find((tab) => tab.id === keepTabId);
+      if (!keepTab) return { ok: false, message: 'The selected tab is no longer in this group.' };
+      const [activeTab] = await chrome.tabs.query({ active: true, lastFocusedWindow: true });
+      const results = [];
+      for (const tab of groupTabs) {
+        if (tab.id !== keepTabId) {
+          results.push(await closeTabAndRecord(tab.id, group.url));
+        }
+      }
+
+      const closedCount = results.filter((result) => result.ok).length;
+      const failedCount = results.length - closedCount;
+      if (closedCount === 0) {
+        return {
+          ok: false,
+          message: results[0]?.message || 'No other duplicate tabs could be closed.'
+        };
+      }
+
+      let focusFailed = false;
+      if (activeTab && activeTab.id !== keepTabId && groupTabs.some((tab) => tab.id === activeTab.id)) {
+        try {
+          await chrome.windows.update(keepTab.windowId, { focused: true });
+          await chrome.tabs.update(keepTabId, { active: true });
+        } catch (err) {
+          focusFailed = true;
+          console.warn('TabUnloader could not activate the kept duplicate tab', err);
+        }
+      }
+      const complete = failedCount === 0 && !focusFailed;
+      const message = failedCount
+        ? `Kept the selected tab and closed ${closedCount}; ${failedCount} other duplicate tab(s) could not be closed.`
+        : focusFailed
+          ? `Kept the selected tab and closed ${closedCount} others, but could not switch to it.`
+          : `Kept the selected tab and closed ${closedCount} other duplicate tab(s). Undo restores them in reverse order.`;
+      return { ok: true, complete, closedCount, message };
+    }
+
+    case 'undoCloseTab': {
+      const entry = rt.closedTabUndo[0];
+      if (!entry) return { ok: false, message: 'There are no closed tabs to undo.' };
+      const [activeTab] = await chrome.tabs.query({ active: true, lastFocusedWindow: true });
+      const tabsBeforeRestore = await chrome.tabs.query({});
+      let restoredTabId = null;
+      if (entry.sessionId) {
+        try {
+          const restored = await chrome.sessions.restore(entry.sessionId);
+          if (restored) {
+            const restoredTabs = await chrome.tabs.query({});
+            const existingIds = new Set(tabsBeforeRestore.map((tab) => tab.id));
+            const newlyRestored = restoredTabs.find((tab) =>
+              !existingIds.has(tab.id) &&
+              tab.url === entry.url &&
+              (!entry.title || tab.title === entry.title)
+            );
+            const restoredSessionTab = restored.tab ||
+              restored.window?.tabs?.find((tab) =>
+                tab.url === entry.url && (!entry.title || tab.title === entry.title)
+              );
+            restoredTabId = newlyRestored?.id ??
+              (Number.isInteger(restoredSessionTab?.id) ? restoredSessionTab.id : null);
+          }
+        } catch (err) {
+          console.warn('TabUnloader session restore failed; reopening the saved URL instead', err);
+        }
+      }
+      let restoredBySession = Boolean(restoredTabId);
+      if (!restoredTabId) {
+        if (!entry.url || isInternalUrl(entry.url)) {
+          return { ok: false, message: 'Chrome cannot restore this tab and its saved URL cannot be reopened.' };
+        }
+        try {
+          const createdTab = await chrome.tabs.create({
+            url: entry.url,
+            active: false,
+            ...(Number.isInteger(entry.windowId) ? { windowId: entry.windowId } : {}),
+            ...(Number.isInteger(entry.index) ? { index: entry.index } : {})
+          });
+          restoredTabId = createdTab.id;
+        } catch (err) {
+          return { ok: false, message: `Could not reopen the tab: ${String(err?.message || err)}` };
+        }
+      }
+
+      await restorePreviouslyActiveTab(activeTab);
+      rt.closedTabUndo.shift();
+      rt.closedTabRedo.unshift({ ...entry, tabId: restoredTabId, sessionId: null });
+      rt.closedTabRedo = rt.closedTabRedo.slice(0, MAX_CLOSED_TAB_HISTORY);
+      await flush();
+      return {
+        ok: true,
+        restored: restoredBySession ? 'session' : 'url',
+        message: restoredBySession
+          ? 'Tab restored in the background. You can redo this action from the popup.'
+          : 'Tab reopened in the background from its saved URL; its previous page state could not be restored.'
+      };
+    }
+
+    case 'redoCloseTab': {
+      const entry = rt.closedTabRedo[0];
+      if (!entry) return { ok: false, message: 'There are no undone tab closes to redo.' };
+      if (!Number.isInteger(entry.tabId)) {
+        return { ok: false, message: 'Could not identify the restored tab to close again.' };
+      }
+      const tab = await chrome.tabs.get(entry.tabId).catch(() => null);
+      if (!tab) return { ok: false, message: 'The restored tab is no longer open.' };
+      const previousSessionIds = await chrome.sessions.getRecentlyClosed({ maxResults: MAX_CLOSED_TAB_HISTORY })
+        .then((sessions) => new Set(sessions.map((session) => session.sessionId).filter(Boolean)))
+        .catch((err) => {
+          console.warn('TabUnloader could not inspect recently closed tabs before redo', err);
+          return new Set();
+        });
+      const previousUndoStack = rt.closedTabUndo.slice();
+      rt.closedTabRedo.shift();
+      rt.closedTabUndo.unshift({ ...entry, tabId: null, sessionId: null });
+      rt.closedTabUndo = rt.closedTabUndo.slice(0, MAX_CLOSED_TAB_HISTORY);
+      await flush();
+      try {
+        await chrome.tabs.remove(tab.id);
+      } catch (err) {
+        rt.closedTabUndo = previousUndoStack;
+        rt.closedTabRedo.unshift(entry);
+        await flush();
+        return { ok: false, message: String(err?.message || err) };
+      }
+      rt.closedTabUndo[0].sessionId = await findRecentClosedSession(tab, previousSessionIds);
+      await flush();
+      return { ok: true, message: 'Redo complete. You can undo this close from the popup.' };
     }
 
     case 'unloadContextTab': {
